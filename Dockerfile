@@ -26,7 +26,7 @@ RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
 COPY web/ ./
 RUN npm run build
 
-FROM docker.io/library/nginx:1.27-alpine AS web
+FROM docker.io/library/nginx:1.31-alpine AS web
 COPY --from=web-build /app/dist /usr/share/nginx/html
 COPY web/nginx.conf /etc/nginx/nginx.conf
 RUN rm -f /etc/nginx/conf.d/default.conf
