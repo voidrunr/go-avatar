@@ -1,0 +1,82 @@
+services:
+  otel-collector:
+    image: docker.io/otel/opentelemetry-collector-contrib:0.120.0
+    command: ["--config=/etc/otel-collector.yml"]
+    volumes:
+      - ./observability/otel-collector.yml:/etc/otel-collector.yml:ro,Z
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+      - "9090:9090"
+    healthcheck:
+      test: ["CMD", "/otelcol-contrib", "validate", "--config=/etc/otel-collector.yml"]
+      interval: 10s
+      timeout: 3s
+      retries: 20
+    depends_on:
+      - jaeger
+
+  jaeger:
+    image: docker.io/jaegertracing/all-in-one:1.67.0
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:16686/ >/dev/null"]
+      interval: 10s
+      timeout: 3s
+      retries: 20
+
+  prometheus:
+    image: docker.io/prom/prometheus:v3.6.0
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus"]
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro,Z
+      - promdata:/prometheus
+    ports:
+      - "9091:9090"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:9090/-/healthy >/dev/null"]
+      interval: 10s
+      timeout: 3s
+      retries: 20
+
+  grafana:
+    image: docker.io/grafana/grafana:12.1.0
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafanadata:/var/lib/grafana
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro,Z
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro,Z
+    ports:
+      - "3001:3000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:3000/api/health >/dev/null"]
+      interval: 10s
+      timeout: 3s
+      retries: 20
+    depends_on:
+      - prometheus
+      - jaeger
+
+  api:
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318}
+      OTEL_EXPORTER_OTLP_INSECURE: ${OTEL_EXPORTER_OTLP_INSECURE:-true}
+      SERVICE_NAME: ${SERVICE_NAME:-go-avatar-api}
+      ENVIRONMENT: ${ENVIRONMENT:-dev}
+
+  worker:
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318}
+      OTEL_EXPORTER_OTLP_INSECURE: ${OTEL_EXPORTER_OTLP_INSECURE:-true}
+      SERVICE_NAME: ${SERVICE_NAME:-go-avatar-worker}
+      ENVIRONMENT: ${ENVIRONMENT:-dev}
+
+volumes:
+  promdata:
+  grafanadata:

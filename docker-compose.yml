@@ -1,0 +1,185 @@
+services:
+  postgres:
+    image: docker.io/library/postgres:19.0-trixie
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-avatar}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-avatar}
+      POSTGRES_DB: ${POSTGRES_DB:-avatar}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-avatar} -d ${POSTGRES_DB:-avatar}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  valkey:
+    image: docker.io/valkey/valkey:9-alpine
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    command: ["valkey-server", "--appendonly", "yes", "--dir", "/data"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - valkeydata:/data
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  rustfs:
+    image: docker.io/rustfs/rustfs:latest
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    environment:
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY:-rustfsadmin}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY:-rustfsadmin}
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+      RUSTFS_OBS_LOG_DIRECTORY: /tmp/rustfs-logs
+      RUSTFS_VOLUMES: /tmp/rustfs-data
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - rustfsdata:/tmp
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:9000/health >/dev/null"]
+      interval: 10s
+      timeout: 3s
+      retries: 20
+
+  rabbitmq:
+    image: docker.io/library/rabbitmq:4-management-alpine
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-avatar}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:-avatar}
+      HOME: /var/lib/rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rabbitmqdata:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  pgadmin:
+    image: docker.io/dpage/pgadmin4:9
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    group_add:
+      - "0"
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL:-admin@example.com}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD:-admin}
+      PGADMIN_LISTEN_PORT: "5050"
+      PGADMIN_DISABLE_POSTFIX: "1"
+    ports:
+      - "5050:5050"
+    volumes:
+      - pgadmindata:/var/lib/pgadmin
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:5050/misc/ping >/dev/null"]
+      interval: 10s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: api
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    environment:
+      RUN_ADDRESS: ":8080"
+      DATABASE_URI: ${DATABASE_URI:-postgres://avatar:avatar@postgres:5432/avatar?sslmode=disable}
+      JWT_SECRET: ${JWT_SECRET:-dev-secret-change-me-please}
+      JWT_TTL: ${JWT_TTL:-24h}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://rustfs:9000}
+      S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-http://localhost:9000}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-rustfsadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-rustfsadmin}
+      S3_BUCKET: ${S3_BUCKET:-avatars}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_USE_SSL: "false"
+      RABBITMQ_URL: ${RABBITMQ_URL:-amqp://avatar:avatar@rabbitmq:5672/}
+      RABBITMQ_QUEUE: ${RABBITMQ_QUEUE:-avatar.uploaded}
+      VALKEY_ADDR: ${VALKEY_ADDR:-valkey:6379}
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+      rustfs:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:8080/healthz >/dev/null"]
+      interval: 10s
+      timeout: 3s
+      retries: 20
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: worker
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    environment:
+      DATABASE_URI: ${DATABASE_URI:-postgres://avatar:avatar@postgres:5432/avatar?sslmode=disable}
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://rustfs:9000}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-rustfsadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-rustfsadmin}
+      S3_BUCKET: ${S3_BUCKET:-avatars}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_USE_SSL: "false"
+      RABBITMQ_URL: ${RABBITMQ_URL:-amqp://avatar:avatar@rabbitmq:5672/}
+      RABBITMQ_QUEUE: ${RABBITMQ_QUEUE:-avatar.uploaded}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      rustfs:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f /usr/local/bin/worker >/dev/null"]
+      interval: 10s
+      timeout: 3s
+      retries: 20
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: web
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    ports:
+      - "3000:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:8080/ >/dev/null"]
+      interval: 10s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  pgdata:
+  valkeydata:
+  rustfsdata:
+  rabbitmqdata:
+  pgadmindata:

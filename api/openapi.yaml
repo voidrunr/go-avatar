@@ -1,0 +1,570 @@
+openapi: 3.1.0
+info:
+  title: go-avatar API
+  version: 0.1.0
+  description: Upload, process, and retrieve user avatars with asynchronous RabbitMQ processing.
+servers:
+  - url: http://localhost:8080
+tags:
+  - name: auth
+  - name: avatars
+  - name: operations
+paths:
+  /healthz:
+    get:
+      tags: [operations]
+      summary: Liveness check
+      operationId: healthz
+      responses:
+        "200":
+          description: Service is alive
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Status"
+  /readyz:
+    get:
+      tags: [operations]
+      summary: Readiness check
+      operationId: readyz
+      responses:
+        "200":
+          description: Service is ready
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Status"
+  /metrics:
+    get:
+      tags: [operations]
+      summary: Prometheus metrics
+      operationId: metrics
+      responses:
+        "200":
+          description: Prometheus exposition format
+          content:
+            text/plain:
+              schema:
+                type: string
+  /api/user/register:
+    post:
+      tags: [auth]
+      summary: Register a user
+      operationId: registerUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Credentials"
+      responses:
+        "201":
+          description: Registered and authenticated
+          headers:
+            Set-Cookie:
+              description: HttpOnly JWT session cookie `avatar_token`
+              schema:
+                type: string
+                example: avatar_token=eyJ...; Path=/api; Max-Age=86400; HttpOnly; SameSite=Lax
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/user/login:
+    post:
+      tags: [auth]
+      summary: Log in
+      operationId: loginUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Credentials"
+      responses:
+        "200":
+          description: Logged in
+          headers:
+            Set-Cookie:
+              description: HttpOnly JWT session cookie `avatar_token`
+              schema:
+                type: string
+                example: avatar_token=eyJ...; Path=/api; Max-Age=86400; HttpOnly; SameSite=Lax
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/user/me:
+    get:
+      tags: [auth]
+      summary: Get the authenticated user
+      operationId: getCurrentUser
+      security:
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Current user
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/user/logout:
+    post:
+      tags: [auth]
+      summary: Log out and clear the session cookie
+      operationId: logoutUser
+      responses:
+        "204":
+          description: Logged out
+          headers:
+            Set-Cookie:
+              description: Expired `avatar_token` cookie
+              schema:
+                type: string
+                example: avatar_token=; Path=/api; Max-Age=0; HttpOnly; SameSite=Lax
+  /api/avatars:
+    post:
+      tags: [avatars]
+      summary: Upload an avatar
+      operationId: uploadAvatar
+      security:
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [avatar]
+              properties:
+                avatar:
+                  type: string
+                  format: binary
+                content_type:
+                  type: string
+                  examples: ["image/png"]
+      responses:
+        "202":
+          description: Upload accepted for processing
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Avatar"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/FileTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMedia"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    get:
+      tags: [avatars]
+      summary: List avatars for the authenticated user
+      operationId: listAvatars
+      security:
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Avatar list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Avatar"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/avatars/{id}:
+    parameters:
+      - $ref: "#/components/parameters/AvatarID"
+    get:
+      tags: [avatars]
+      summary: Get avatar metadata
+      operationId: getAvatar
+      security:
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Avatar metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Avatar"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      tags: [avatars]
+      summary: Delete an avatar
+      operationId: deleteAvatar
+      security:
+        - cookieAuth: []
+      responses:
+        "204":
+          description: Deleted
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/avatars/{id}/share:
+    parameters:
+      - $ref: "#/components/parameters/AvatarID"
+    post:
+      tags: [avatars]
+      summary: Create or reuse the public share link for a ready avatar
+      description: Returns the same link on repeated calls until it is revoked or the avatar is deleted.
+      operationId: shareAvatar
+      security:
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Public share link path
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ShareLink"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/AvatarNotReady"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      tags: [avatars]
+      summary: Revoke the public share link
+      description: Idempotent. After revocation the previous link returns 404; the next POST creates a new link.
+      operationId: revokeAvatarShare
+      security:
+        - cookieAuth: []
+      responses:
+        "204":
+          description: Share link revoked
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/share/avatars/{token}:
+    parameters:
+      - $ref: "#/components/parameters/ShareToken"
+    get:
+      tags: [avatars]
+      summary: Download a processed avatar through its public share link
+      description: No authentication is required. Only ready avatars are served; revoked, deleted, and unknown links return 404.
+      operationId: getSharedAvatarContent
+      security: []
+      responses:
+        "200":
+          description: Processed avatar JPEG
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
+          content:
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+        "404":
+          $ref: "#/components/responses/ShareNotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/avatars/{id}/content:
+    parameters:
+      - $ref: "#/components/parameters/AvatarID"
+    get:
+      tags: [avatars]
+      summary: Download processed avatar bytes, or original bytes while processing
+      operationId: getAvatarContent
+      security:
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Avatar image
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: private, max-age=60
+          content:
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+            image/png:
+              schema:
+                type: string
+                format: binary
+            image/gif:
+              schema:
+                type: string
+                format: binary
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/avatars/{id}/original:
+    parameters:
+      - $ref: "#/components/parameters/AvatarID"
+    get:
+      tags: [avatars]
+      summary: Download original avatar bytes
+      operationId: getAvatarOriginal
+      security:
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Original avatar image
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: private, max-age=60
+          content:
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+            image/png:
+              schema:
+                type: string
+                format: binary
+            image/gif:
+              schema:
+                type: string
+                format: binary
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: avatar_token
+  parameters:
+    AvatarID:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    ShareToken:
+      name: token
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        description: Opaque token returned in the public share path
+  schemas:
+    ShareLink:
+      type: object
+      required: [path]
+      properties:
+        path:
+          type: string
+          example: /api/share/avatars/AbCdEf0123456789AbCdEf0123456789AbCdEf01234
+    Status:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          example: ok
+    Credentials:
+      type: object
+      required: [login, password]
+      properties:
+        login:
+          type: string
+          minLength: 1
+        password:
+          type: string
+          minLength: 1
+          format: password
+    User:
+      type: object
+      required: [id, login, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        login:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    AvatarStatus:
+      type: string
+      enum: [pending, processing, ready, failed]
+    Avatar:
+      type: object
+      required:
+        - id
+        - user_id
+        - status
+        - original_name
+        - content_type
+        - size
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        user_id:
+          type: string
+        status:
+          $ref: "#/components/schemas/AvatarStatus"
+        original_name:
+          type: string
+        content_type:
+          type: string
+          enum: [image/jpeg, image/png, image/gif]
+        size:
+          type: integer
+          format: int64
+        error:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          examples: ["invalid input", "unauthorized", "not found"]
+  responses:
+    BadRequest:
+      description: Invalid request
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unauthorized:
+      description: Missing, invalid, or expired session cookie
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: Avatar belongs to another user
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: Avatar not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Conflict:
+      description: Login already exists
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    AvatarNotReady:
+      description: Avatar has not finished processing
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: avatar not ready
+    ShareNotFound:
+      description: Share link not found, revoked, or the avatar is not ready
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    UnsupportedMedia:
+      description: Uploaded file is not a supported image
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    FileTooLarge:
+      description: Uploaded file exceeds the configured limit
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    RateLimited:
+      description: Too many requests
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    InternalError:
+      description: Unexpected server error
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
