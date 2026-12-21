@@ -52,18 +52,54 @@ func (c *Cache) Delete(ctx context.Context, key string) error {
 	return c.client.Do(ctx, cmd).Error()
 }
 
-func (c *Cache) Incr(ctx context.Context, key string, window time.Duration) (int64, error) {
-	// Simple fixed window counter.
-	incr := c.client.B().Incr().Key(key).Build()
-	n, err := c.client.Do(ctx, incr).AsInt64()
+var allowScript = valkey.NewLuaScript(`local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local refill_ms = tonumber(ARGV[2])
+local burst = tonumber(ARGV[3])
+local ttl_ms = tonumber(ARGV[4])
+local data = redis.call('HMGET', key, 'tokens', 'ts')
+local tokens = tonumber(data[1])
+local ts = tonumber(data[2])
+if tokens == nil then tokens = burst ts = now end
+local delta = math.max(0, now - ts)
+tokens = math.min(burst, tokens + (delta / refill_ms))
+local allowed = 0
+local retry_ms = 0
+if tokens >= 1 then
+  allowed = 1
+  tokens = tokens - 1
+else
+  retry_ms = math.ceil((1 - tokens) * refill_ms)
+end
+redis.call('HMSET', key, 'tokens', tokens, 'ts', now)
+redis.call('PEXPIRE', key, ttl_ms)
+return {allowed, retry_ms}`)
+
+func (c *Cache) Allow(ctx context.Context, key string, rps int, burst int, now time.Time) (bool, time.Duration, error) {
+	refillMS := max(int64(time.Second/time.Millisecond)/int64(rps), 1)
+	ttlMS := int64(burst) * 2000
+	resp := allowScript.Exec(ctx, c.client, []string{key}, []string{
+		fmt.Sprintf("%d", now.UnixMilli()),
+		fmt.Sprintf("%d", refillMS),
+		fmt.Sprintf("%d", burst),
+		fmt.Sprintf("%d", ttlMS),
+	})
+	if err := resp.Error(); err != nil {
+		return false, 0, err
+	}
+	arr, err := resp.ToArray()
+	if err != nil || len(arr) < 2 {
+		return false, 0, fmt.Errorf("unexpected rate limit response")
+	}
+	allowed, err := arr[0].AsInt64()
 	if err != nil {
-		return 0, err
+		return false, 0, err
 	}
-	if n == 1 {
-		expire := c.client.B().Expire().Key(key).Seconds(int64(window.Seconds())).Build()
-		_ = c.client.Do(ctx, expire).Error()
+	retryMS, err := arr[1].AsInt64()
+	if err != nil {
+		return false, 0, err
 	}
-	return n, nil
+	return allowed == 1, time.Duration(retryMS) * time.Millisecond, nil
 }
 
 func (c *Cache) Ping(ctx context.Context) error {

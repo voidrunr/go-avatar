@@ -140,7 +140,7 @@ func TestWorkerHandleInvalidPayload(t *testing.T) {
 	}
 }
 
-func TestWorkerHandleMarksFailure(t *testing.T) {
+func TestWorkerHandleDoesNotMarkTransientFailure(t *testing.T) {
 	t.Parallel()
 	repo := &fakeWorkerAvatarRepo{}
 	processed := &fakeProcessedEvents{seen: map[string]bool{}}
@@ -150,6 +150,28 @@ func TestWorkerHandleMarksFailure(t *testing.T) {
 	err := worker.Handle(context.Background(), uploadPayload(t, "e1", "a1", "u1", "avatars/u1/a1/original.png"))
 	if err == nil {
 		t.Fatal("expected error")
+	}
+	if errors.Is(err, domain.ErrPermanent) {
+		t.Fatalf("transient error marked permanent: %v", err)
+	}
+	if len(repo.statuses) != 1 || repo.statuses[0] != domain.AvatarStatusProcessing {
+		t.Fatalf("statuses=%v", repo.statuses)
+	}
+	if processed.seen["e1"] {
+		t.Fatal("event marked processed after failure")
+	}
+}
+
+func TestWorkerHandleMarksPermanentFailure(t *testing.T) {
+	t.Parallel()
+	repo := &fakeWorkerAvatarRepo{}
+	processed := &fakeProcessedEvents{seen: map[string]bool{}}
+	store := &fakeWorkerStore{objects: map[string][]byte{}, getErr: domain.ErrNotFound}
+	worker := NewWorker(repo, processed, store, workerLogger())
+
+	err := worker.Handle(context.Background(), uploadPayload(t, "e1", "a1", "u1", "avatars/u1/a1/original.png"))
+	if !errors.Is(err, domain.ErrPermanent) {
+		t.Fatalf("expected permanent error, got %v", err)
 	}
 	if len(repo.statuses) != 2 || repo.statuses[1] != domain.AvatarStatusFailed {
 		t.Fatalf("statuses=%v", repo.statuses)
@@ -193,5 +215,21 @@ func TestHandleWithRetryStopsOnContextCancel(t *testing.T) {
 	err := worker.HandleWithRetry(ctx, []byte("{"), 3)
 	if err == nil {
 		t.Fatal("expected error")
+	}
+}
+
+func TestHandleWithRetryDoesNotRetryPermanent(t *testing.T) {
+	t.Parallel()
+	repo := &fakeWorkerAvatarRepo{}
+	processed := &fakeProcessedEvents{seen: map[string]bool{}}
+	store := &fakeWorkerStore{objects: map[string][]byte{}}
+	worker := NewWorker(repo, processed, store, workerLogger())
+
+	err := worker.HandleWithRetry(context.Background(), []byte("{"), 3)
+	if !errors.Is(err, domain.ErrPermanent) {
+		t.Fatalf("expected permanent error, got %v", err)
+	}
+	if len(repo.statuses) != 0 {
+		t.Fatalf("unexpected status updates: %v", repo.statuses)
 	}
 }

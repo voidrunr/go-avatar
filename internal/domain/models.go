@@ -24,6 +24,7 @@ var (
 	ErrRateLimited      = errors.New("rate limited")
 	ErrUnsupportedMedia = errors.New("unsupported media type")
 	ErrAvatarNotReady   = errors.New("avatar not ready")
+	ErrPermanent        = errors.New("permanent error")
 )
 
 type User struct {
@@ -100,13 +101,6 @@ type ObjectStorage interface {
 	Get(ctx context.Context, key string) ([]byte, string, error)
 	Delete(ctx context.Context, key string) error
 	PresignGet(ctx context.Context, key string, ttl time.Duration) (string, error)
-}
-
-type Cache interface {
-	Get(ctx context.Context, key string) ([]byte, bool, error)
-	Set(ctx context.Context, key string, value []byte, ttl time.Duration) error
-	Delete(ctx context.Context, key string) error
-	Incr(ctx context.Context, key string, window time.Duration) (int64, error)
 }
 
 type Publisher interface {

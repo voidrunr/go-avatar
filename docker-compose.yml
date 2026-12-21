@@ -98,6 +98,7 @@ services:
       dockerfile: Dockerfile
       target: api
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    restart: unless-stopped
     environment:
       RUN_ADDRESS: ":8080"
       DATABASE_URI: ${DATABASE_URI:-postgres://avatar:avatar@postgres:5432/avatar?sslmode=disable}
@@ -137,6 +138,7 @@ services:
       dockerfile: Dockerfile
       target: worker
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    restart: unless-stopped
     environment:
       DATABASE_URI: ${DATABASE_URI:-postgres://avatar:avatar@postgres:5432/avatar?sslmode=disable}
       S3_ENDPOINT: ${S3_ENDPOINT:-http://rustfs:9000}

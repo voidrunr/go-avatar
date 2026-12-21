@@ -17,7 +17,9 @@ The web UI is available at
 API at `http://localhost:8080`
 pgAdmin at `http://localhost:5050`
 RabbitMQ management UI at `http://localhost:15672` (`avatar` / `avatar` by default)
-API health checks are available at `/healthz` and `/readyz`
+Health checks:
+    `/healthz` (liveness)
+    `/readyz`  (readiness - PostgreSQL / S3 /RabbitMQ)
 Prometheus metrics are exposed at `/metrics`
 
 `make` uses `podman compose` by default.

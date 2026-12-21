@@ -10,6 +10,7 @@ import (
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
+	"github.com/voidrunr/go-avatar/internal/domain"
 )
 
 type Storage struct {
@@ -69,6 +70,9 @@ func (s *Storage) Get(ctx context.Context, key string) ([]byte, string, error) {
 	defer func() { _ = obj.Close() }()
 	info, err := obj.Stat()
 	if err != nil {
+		if minio.ToErrorResponse(err).Code == "NoSuchKey" {
+			return nil, "", domain.ErrNotFound
+		}
 		return nil, "", fmt.Errorf("stat object: %w", err)
 	}
 	b, err := io.ReadAll(obj)
@@ -93,4 +97,15 @@ func (s *Storage) PresignGet(ctx context.Context, key string, ttl time.Duration)
 		return "", fmt.Errorf("presign: %w", err)
 	}
 	return u.String(), nil
+}
+
+func (s *Storage) Health(ctx context.Context) error {
+	exists, err := s.client.BucketExists(ctx, s.bucket)
+	if err != nil {
+		return fmt.Errorf("bucket exists: %w", err)
+	}
+	if !exists {
+		return fmt.Errorf("bucket %q not found", s.bucket)
+	}
+	return nil
 }

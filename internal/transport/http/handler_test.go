@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -251,7 +252,7 @@ func newTestEnv(secure bool, ttl time.Duration) testEnv {
 	cache := newFakeCache()
 	auth := service.NewAuthService(users, "test-secret", ttl)
 	avatarSvc := service.NewAvatarService(avatars, &fakeOutbox{}, store, cache, fakeTx{})
-	handler := httptransport.New(auth, avatarSvc, discardLogger(), 5<<20, nil, secure, ttl).Routes()
+	handler := httptransport.New(auth, avatarSvc, discardLogger(), 5<<20, nil, secure, ttl, nil).Routes()
 	return testEnv{handler: handler, avatars: avatars, store: store}
 }
 
@@ -360,32 +361,55 @@ func (b *multipartBody) ContentType() string {
 	return "multipart/form-data; boundary=" + b.boundary
 }
 
-func TestHealthzAndUnauthorized(t *testing.T) {
+func TestHealthzReadyzAndUnauthorized(t *testing.T) {
 	t.Parallel()
-	h := newTestHandler()
+	users := newFakeUserRepo()
+	avatars := newFakeAvatarRepo()
+	store := newFakeStore()
+	cache := newFakeCache()
+	auth := service.NewAuthService(users, "test-secret", time.Hour)
+	avatarSvc := service.NewAvatarService(avatars, &fakeOutbox{}, store, cache, fakeTx{})
+	var readyErr error
+	ready := func(context.Context) error { return readyErr }
+	h := httptransport.New(auth, avatarSvc, discardLogger(), 5<<20, nil, false, time.Hour, ready)
+	routes := h.Routes()
 
-	rec := request(t, h, http.MethodGet, "/healthz", "", nil, "")
+	rec := request(t, routes, http.MethodGet, "/healthz", "", nil, "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("healthz status=%d", rec.Code)
 	}
-	rec = request(t, h, http.MethodGet, "/api/avatars", "", nil, "")
+	rec = request(t, routes, http.MethodGet, "/readyz", "", nil, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("readyz status=%d", rec.Code)
+	}
+	readyErr = errors.New("db down")
+	rec = request(t, routes, http.MethodGet, "/readyz", "", nil, "")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("readyz unavailable status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = request(t, routes, http.MethodGet, "/healthz", "", nil, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("healthz should stay ok status=%d", rec.Code)
+	}
+
+	rec = request(t, routes, http.MethodGet, "/api/avatars", "", nil, "")
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthorized status=%d", rec.Code)
 	}
-	rec = request(t, h, http.MethodGet, "/api/user/me", "", nil, "")
+	rec = request(t, routes, http.MethodGet, "/api/user/me", "", nil, "")
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("me unauthorized status=%d", rec.Code)
 	}
-	rec = request(t, h, http.MethodGet, "/api/avatars", "bad-token", nil, "")
+	rec = request(t, routes, http.MethodGet, "/api/avatars", "bad-token", nil, "")
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("bad token status=%d", rec.Code)
 	}
 
-	token := register(t, h, "bearer")
+	token := register(t, routes, "bearer")
 	req := httptest.NewRequest(http.MethodGet, "/api/avatars", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	routes.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("bearer-only status=%d", rec.Code)
 	}

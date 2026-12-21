@@ -2,42 +2,107 @@ package rabbitmq
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
+	"net"
+	"sync"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/voidrunr/go-avatar/internal/domain"
 )
 
-type Publisher struct {
-	conn  *amqp.Connection
-	ch    *amqp.Channel
-	queue string
+const (
+	dlqSuffix    = ".dlq"
+	retryHeader  = "x-retry-count"
+	reasonHeader = "x-error-reason"
+)
+
+type retrySpec struct {
+	suffix string
+	delay  time.Duration
 }
 
-func NewPublisher(url, queue string) (*Publisher, error) {
-	conn, err := amqp.Dial(url)
+var retrySpecs = []retrySpec{
+	{".retry.5s", 5 * time.Second},
+	{".retry.30s", 30 * time.Second},
+	{".retry.2m", 2 * time.Minute},
+}
+
+func declareTopology(ch *amqp.Channel, queue string) error {
+	if _, err := ch.QueueDeclare(queue, true, false, false, false, nil); err != nil {
+		return fmt.Errorf("queue declare: %w", err)
+	}
+	if _, err := ch.QueueDeclare(queue+dlqSuffix, true, false, false, false, nil); err != nil {
+		return fmt.Errorf("dlq declare: %w", err)
+	}
+	for _, spec := range retrySpecs {
+		args := amqp.Table{
+			"x-message-ttl":             int32(spec.delay.Milliseconds()),
+			"x-dead-letter-exchange":    "",
+			"x-dead-letter-routing-key": queue,
+		}
+		if _, err := ch.QueueDeclare(queue+spec.suffix, true, false, false, false, args); err != nil {
+			return fmt.Errorf("retry queue declare %s: %w", spec.suffix, err)
+		}
+	}
+	return nil
+}
+
+func dial(ctx context.Context, url string) (*amqp.Connection, *amqp.Channel, error) {
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	conn, err := amqp.DialConfig(url, amqp.Config{
+		Heartbeat: 10 * time.Second,
+		Locale:    "en_US",
+		Dial: func(network, addr string) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, addr)
+		},
+	})
 	if err != nil {
-		return nil, fmt.Errorf("rabbit dial: %w", err)
+		return nil, nil, fmt.Errorf("rabbit dial: %w", err)
 	}
 	ch, err := conn.Channel()
 	if err != nil {
 		_ = conn.Close()
-		return nil, fmt.Errorf("rabbit channel: %w", err)
+		return nil, nil, fmt.Errorf("rabbit channel: %w", err)
 	}
-	if _, err := ch.QueueDeclare(queue, true, false, false, false, nil); err != nil {
+	return conn, ch, nil
+}
+
+type Publisher struct {
+	mu    sync.Mutex
+	url   string
+	queue string
+	conn  *amqp.Connection
+	ch    *amqp.Channel
+}
+
+func NewPublisher(url, queue string) (*Publisher, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, ch, err := dial(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	if err := declareTopology(ch, queue); err != nil {
 		_ = ch.Close()
 		_ = conn.Close()
-		return nil, fmt.Errorf("queue declare: %w", err)
+		return nil, err
 	}
-	return &Publisher{conn: conn, ch: ch, queue: queue}, nil
+	return &Publisher{url: url, queue: queue, conn: conn, ch: ch}, nil
 }
 
 func (p *Publisher) Publish(ctx context.Context, event domain.OutboxEvent) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return p.ch.PublishWithContext(ctx, "", p.queue, false, false, amqp.Publishing{
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.ensure(ctx); err != nil {
+		return err
+	}
+	err := p.ch.PublishWithContext(ctx, "", p.queue, false, false, amqp.Publishing{
 		ContentType:  "application/json",
 		DeliveryMode: amqp.Persistent,
 		MessageId:    event.EventID,
@@ -45,80 +110,222 @@ func (p *Publisher) Publish(ctx context.Context, event domain.OutboxEvent) error
 		Timestamp:    time.Now().UTC(),
 		Body:         event.Payload,
 	})
+	if err != nil {
+		p.resetLocked()
+		return err
+	}
+	return nil
+}
+
+func (p *Publisher) ensure(ctx context.Context) error {
+	if p.ch != nil && !p.ch.IsClosed() && p.conn != nil && !p.conn.IsClosed() {
+		return nil
+	}
+	p.resetLocked()
+	conn, ch, err := dial(ctx, p.url)
+	if err != nil {
+		return err
+	}
+	if err := declareTopology(ch, p.queue); err != nil {
+		_ = ch.Close()
+		_ = conn.Close()
+		return err
+	}
+	p.conn, p.ch = conn, ch
+	return nil
+}
+
+func (p *Publisher) resetLocked() {
+	if p.ch != nil {
+		_ = p.ch.Close()
+		p.ch = nil
+	}
+	if p.conn != nil {
+		_ = p.conn.Close()
+		p.conn = nil
+	}
+}
+
+func (p *Publisher) Health(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.ensure(ctx); err != nil {
+		return err
+	}
+	conn := p.conn
+	done := make(chan error, 1)
+	go func() {
+		ch, err := conn.Channel()
+		if err != nil {
+			done <- err
+			return
+		}
+		defer func() { _ = ch.Close() }()
+		_, err = ch.QueueDeclarePassive(p.queue, true, false, false, false, nil)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			p.resetLocked()
+		}
+		return err
+	case <-ctx.Done():
+		p.resetLocked()
+		return ctx.Err()
+	}
 }
 
 func (p *Publisher) Close() error {
-	if p.ch != nil {
-		_ = p.ch.Close()
-	}
-	if p.conn != nil {
-		return p.conn.Close()
-	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.resetLocked()
 	return nil
 }
 
 type Consumer struct {
-	conn  *amqp.Connection
-	ch    *amqp.Channel
+	url   string
 	queue string
 	log   *slog.Logger
 }
 
-func NewConsumer(url, queue string, log *slog.Logger) (*Consumer, error) {
-	conn, err := amqp.Dial(url)
-	if err != nil {
-		return nil, fmt.Errorf("rabbit dial: %w", err)
-	}
-	ch, err := conn.Channel()
-	if err != nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("rabbit channel: %w", err)
-	}
-	if _, err := ch.QueueDeclare(queue, true, false, false, false, nil); err != nil {
-		_ = ch.Close()
-		_ = conn.Close()
-		return nil, fmt.Errorf("queue declare: %w", err)
-	}
-	if err := ch.Qos(10, 0, false); err != nil {
-		_ = ch.Close()
-		_ = conn.Close()
-		return nil, fmt.Errorf("qos: %w", err)
-	}
-	return &Consumer{conn: conn, ch: ch, queue: queue, log: log}, nil
+func NewConsumer(url, queue string, log *slog.Logger) *Consumer {
+	return &Consumer{url: url, queue: queue, log: log}
 }
 
 func (c *Consumer) Consume(ctx context.Context, handler func(context.Context, []byte) error) error {
-	msgs, err := c.ch.Consume(c.queue, "", false, false, false, false, nil)
-	if err != nil {
-		return fmt.Errorf("consume: %w", err)
-	}
+	backoff := time.Second
 	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		err := c.consumeOnce(ctx, handler)
+		if err == nil || ctx.Err() != nil {
+			return nil
+		}
+		c.log.Error("consumer disconnected, reconnecting", "err", err, "backoff", backoff.String())
 		select {
 		case <-ctx.Done():
 			return nil
-		case msg, ok := <-msgs:
-			if !ok {
-				return fmt.Errorf("rabbit channel closed")
-			}
-			hctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			err := handler(hctx, msg.Body)
-			cancel()
-			if err != nil {
-				c.log.Error("handle message", "err", err, "message_id", msg.MessageId)
-				_ = msg.Nack(false, true)
-				continue
-			}
-			_ = msg.Ack(false)
+		case <-time.After(jitter(backoff)):
+		}
+		backoff *= 2
+		if backoff > 30*time.Second {
+			backoff = 30 * time.Second
 		}
 	}
 }
 
-func (c *Consumer) Close() error {
-	if c.ch != nil {
-		_ = c.ch.Close()
+func (c *Consumer) consumeOnce(ctx context.Context, handler func(context.Context, []byte) error) error {
+	conn, ch, err := dial(ctx, c.url)
+	if err != nil {
+		return err
 	}
-	if c.conn != nil {
-		return c.conn.Close()
+	defer func() { _ = ch.Close(); _ = conn.Close() }()
+	if err := declareTopology(ch, c.queue); err != nil {
+		return err
 	}
-	return nil
+	if err := ch.Qos(10, 0, false); err != nil {
+		return fmt.Errorf("qos: %w", err)
+	}
+	msgs, err := ch.Consume(c.queue, "", false, false, false, false, nil)
+	if err != nil {
+		return fmt.Errorf("consume: %w", err)
+	}
+	connClosed := conn.NotifyClose(make(chan *amqp.Error, 1))
+	chClosed := ch.NotifyClose(make(chan *amqp.Error, 1))
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case err := <-connClosed:
+			if err != nil {
+				return err
+			}
+			return errors.New("rabbit connection closed")
+		case err := <-chClosed:
+			if err != nil {
+				return err
+			}
+			return errors.New("rabbit channel closed")
+		case msg, ok := <-msgs:
+			if !ok {
+				return errors.New("rabbit deliveries channel closed")
+			}
+			if err := c.handleDelivery(ctx, ch, msg, handler); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (c *Consumer) handleDelivery(ctx context.Context, ch *amqp.Channel, msg amqp.Delivery, handler func(context.Context, []byte) error) error {
+	hctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	err := handler(hctx, msg.Body)
+	cancel()
+	if err == nil {
+		return msg.Ack(false)
+	}
+	if ctx.Err() != nil {
+		return msg.Nack(false, true)
+	}
+
+	current := retryCount(msg.Headers)
+	next := current + 1
+	if errors.Is(err, domain.ErrPermanent) || next > len(retrySpecs) {
+		c.log.Error("sending message to dlq", "message_id", msg.MessageId, "retry_count", current, "err", err)
+		if err := republish(ctx, ch, c.queue+dlqSuffix, msg, current, err.Error()); err != nil {
+			_ = msg.Nack(false, true)
+			return fmt.Errorf("publish dlq: %w", err)
+		}
+		return msg.Ack(false)
+	}
+	spec := retrySpecs[next-1]
+	c.log.Warn("retrying message", "message_id", msg.MessageId, "retry_count", next, "delay", spec.delay.String(), "err", err)
+	if err := republish(ctx, ch, c.queue+spec.suffix, msg, next, err.Error()); err != nil {
+		_ = msg.Nack(false, true)
+		return fmt.Errorf("publish retry: %w", err)
+	}
+	return msg.Ack(false)
+}
+
+func republish(ctx context.Context, ch *amqp.Channel, queue string, msg amqp.Delivery, retry int, reason string) error {
+	headers := msg.Headers
+	if headers == nil {
+		headers = amqp.Table{}
+	}
+	headers[retryHeader] = int32(retry)
+	headers[reasonHeader] = reason
+	contentType := msg.ContentType
+	if contentType == "" {
+		contentType = "application/json"
+	}
+	pubCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return ch.PublishWithContext(pubCtx, "", queue, false, false, amqp.Publishing{
+		ContentType:  contentType,
+		DeliveryMode: amqp.Persistent,
+		MessageId:    msg.MessageId,
+		Type:         msg.Type,
+		Timestamp:    time.Now().UTC(),
+		Headers:      headers,
+		Body:         msg.Body,
+	})
+}
+
+func retryCount(headers amqp.Table) int {
+	switch n := headers[retryHeader].(type) {
+	case int32:
+		return int(n)
+	case int64:
+		return int(n)
+	}
+	return 0
+}
+
+func jitter(d time.Duration) time.Duration {
+	if d <= 0 {
+		return time.Second
+	}
+	return time.Duration(float64(d) * (0.8 + rand.Float64()*0.4))
 }

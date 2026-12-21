@@ -2,43 +2,49 @@ package valkey
 
 import (
 	"context"
+	"math"
 	"net"
 	"net/http"
+	"strconv"
 	"time"
 )
 
-type Counter interface {
-	Incr(ctx context.Context, key string, window time.Duration) (int64, error)
+type Allower interface {
+	Allow(ctx context.Context, key string, rps int, burst int, now time.Time) (bool, time.Duration, error)
 }
 
 type Limiter struct {
-	cache  Counter
-	limit  int
-	window time.Duration
+	cache Allower
+	rps   int
+	burst int
 }
 
-func NewLimiter(cache Counter, limit int, window time.Duration) *Limiter {
-	if limit <= 0 {
-		limit = 10
+func NewLimiter(cache Allower, rps int, burst int) *Limiter {
+	if rps <= 0 {
+		rps = 10
 	}
-	if window <= 0 {
-		window = time.Minute
+	if burst <= 0 {
+		burst = rps
 	}
-	return &Limiter{cache: cache, limit: limit, window: window}
+	return &Limiter{cache: cache, rps: rps, burst: burst}
 }
 
 func (l *Limiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ip := clientIP(r)
-		key := "rl:" + ip + ":" + r.URL.Path
-		n, err := l.cache.Incr(r.Context(), key, l.window)
+		key := "rl:tb:" + ip + ":" + r.URL.Path
+		allowed, retryAfter, err := l.cache.Allow(r.Context(), key, l.rps, l.burst, time.Now().UTC())
 		if err != nil {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if int(n) > l.limit {
+		if !allowed {
+			secs := int(math.Ceil(retryAfter.Seconds()))
+			if secs < 1 {
+				secs = 1
+			}
 			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("Retry-After", "60")
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = w.Write([]byte(`{"error":"rate limited"}`))
 			return
