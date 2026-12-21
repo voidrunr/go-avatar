@@ -448,7 +448,7 @@ func TestLogoutClearsCookie(t *testing.T) {
 func TestRegisterLoginAndAvatarFlow(t *testing.T) {
 	t.Parallel()
 	h := newTestHandler()
-	token := register(t, h, "alice")
+	register(t, h, "alice")
 
 	loginRec := request(t, h, http.MethodPost, "/api/user/login", "", strings.NewReader(`{"login":"alice","password":"password123"}`), "application/json")
 	if loginRec.Code != http.StatusOK {
@@ -466,7 +466,7 @@ func TestRegisterLoginAndAvatarFlow(t *testing.T) {
 	}
 	loginCookie := responseCookie(t, loginRec, "avatar_token")
 	assertAuthCookie(t, loginCookie, false, time.Hour)
-	token = loginCookie.Value
+	token := loginCookie.Value
 
 	rec := request(t, h, http.MethodGet, "/api/user/me", token, nil, "")
 	if rec.Code != http.StatusOK {
