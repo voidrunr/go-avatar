@@ -3,11 +3,14 @@ package telemetry
 import (
 	"context"
 	"fmt"
+	"net/url"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/propagation"
 	sdkresource "go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
@@ -21,13 +24,25 @@ type TraceConfig struct {
 
 type Shutdown func(context.Context) error
 
+func signalEndpoint(endpoint, path string) string {
+	u, err := url.Parse(endpoint)
+	if err != nil || (u.Path != "" && u.Path != "/") {
+		return endpoint
+	}
+	return strings.TrimRight(endpoint, "/") + path
+}
+
 func SetupTraces(ctx context.Context, cfg TraceConfig) (Shutdown, error) {
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+		propagation.TraceContext{},
+		propagation.Baggage{},
+	))
 	if cfg.Endpoint == "" {
 		return func(context.Context) error { return nil }, nil
 	}
 
 	exporterOpts := []otlptracehttp.Option{
-		otlptracehttp.WithEndpointURL(cfg.Endpoint),
+		otlptracehttp.WithEndpointURL(signalEndpoint(cfg.Endpoint, "/v1/traces")),
 		otlptracehttp.WithTimeout(5 * time.Second),
 	}
 	if cfg.Insecure {

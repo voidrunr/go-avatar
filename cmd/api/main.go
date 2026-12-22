@@ -35,7 +35,10 @@ type tracedPublisher struct {
 }
 
 func (p tracedPublisher) Publish(ctx context.Context, event domain.OutboxEvent) error {
-	ctx, span := p.tracer.Start(ctx, "outbox.publish")
+	ctx = telemetry.ExtractTraceParent(ctx, event.TraceParent)
+	ctx, span := p.tracer.Start(ctx, "outbox.publish",
+		trace.WithSpanKind(trace.SpanKindProducer),
+	)
 	defer span.End()
 	err := p.inner.Publish(ctx, event)
 	telemetry.RecordSpanError(span, err)
@@ -49,26 +52,41 @@ func (p tracedPublisher) Publish(ctx context.Context, event domain.OutboxEvent) 
 
 func main() {
 	cfg := config.Load(true)
-	log := logger.New(os.Getenv("LOG_LEVEL"))
+	baseLog := logger.New(os.Getenv("LOG_LEVEL"))
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	shutdownTraces, err := telemetry.SetupTraces(ctx, telemetry.TraceConfig{
+	traceCfg := telemetry.TraceConfig{
 		Endpoint:    cfg.OTLPEndpoint,
 		Insecure:    cfg.OTelInsecure,
 		ServiceName: cfg.ServiceName,
 		Environment: cfg.Environment,
-	})
+	}
+	shutdownTraces, err := telemetry.SetupTraces(ctx, traceCfg)
 	if err != nil {
-		log.Error("setup traces", "err", err)
+		baseLog.Error("setup traces", "err", err)
 		os.Exit(1)
 	}
 	defer func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := shutdownTraces(shutdownCtx); err != nil {
-			log.Error("shutdown traces", "err", err)
+			baseLog.Error("shutdown traces", "err", err)
+		}
+	}()
+
+	otlpLogHandler, shutdownLogs, err := telemetry.SetupLogs(ctx, traceCfg)
+	if err != nil {
+		baseLog.Error("setup logs", "err", err)
+		os.Exit(1)
+	}
+	log := logger.NewWithOTLP(os.Getenv("LOG_LEVEL"), otlpLogHandler, cfg.ServiceName, cfg.Environment)
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := shutdownLogs(shutdownCtx); err != nil {
+			baseLog.Error("shutdown logs", "err", err)
 		}
 	}()
 
@@ -148,7 +166,7 @@ func main() {
 	go outboxWorker.Run(ctx)
 
 	go func() {
-		log.Info("api listening", "addr", cfg.RunAddress)
+		log.InfoContext(ctx, "api listening", "addr", cfg.RunAddress)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("http server", "err", err)
 			stop()
@@ -156,7 +174,7 @@ func main() {
 	}()
 
 	<-ctx.Done()
-	log.Info("shutting down api")
+	log.InfoContext(ctx, "shutting down api")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)

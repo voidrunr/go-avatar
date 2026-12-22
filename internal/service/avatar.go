@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/voidrunr/go-avatar/internal/domain"
+	"github.com/voidrunr/go-avatar/internal/telemetry"
 )
 
 type AvatarRepo interface {
@@ -118,6 +119,7 @@ func (s *AvatarService) Upload(ctx context.Context, userID, filename, contentTyp
 		AggregateID: avatarID,
 		EventType:   "avatar.uploaded",
 		Payload:     payload,
+		TraceParent: telemetry.InjectTraceParent(ctx),
 		Status:      "pending",
 		AvailableAt: now,
 		CreatedAt:   now,
