@@ -14,3 +14,13 @@ datasources:
     access: proxy
     url: http://jaeger:16686
     editable: false
+  - name: OpenSearch
+    uid: opensearch
+    type: elasticsearch
+    access: proxy
+    url: http://opensearch:9200
+    database: go-avatar-logs*
+    jsonData:
+      timeField: "@timestamp"
+      version: "7.10.2"
+    editable: false

@@ -63,14 +63,10 @@ services:
 
   opensearch-init:
     image: docker.io/curlimages/curl:8.12.1
-    entrypoint: ["/bin/sh", "-c"]
-    command:
-      - |
-        until code=$$(curl -s -o /dev/null -w '%{http_code}' -X POST \
-          -H 'osd-xsrf: true' -H 'Content-Type: application/json' \
-          http://opensearch-dashboards:5601/api/saved_objects/index-pattern/go-avatar-logs \
-          -d '{"attributes":{"title":"go-avatar-logs*","timeFieldName":"@timestamp"}}'); \
-          [ "$$code" = "200" ] || [ "$$code" = "409" ]; do sleep 3; done
+    entrypoint: ["/bin/sh", "/init.sh"]
+    volumes:
+      - ./observability/opensearch-init.sh:/init.sh:ro,Z
+      - ./observability/opensearch:/init:ro,Z
     depends_on:
       opensearch-dashboards:
         condition: service_healthy

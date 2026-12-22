@@ -65,11 +65,13 @@ Observability endpoints:
 - Jaeger UI — http://localhost:16686 (API → outbox → RabbitMQ → worker is one trace)
 - Prometheus — http://localhost:9091 (API `:8080/metrics`, worker `:9091/metrics`)
 - Grafana — http://localhost:3001 (`admin` / `admin`)
-- OpenSearch Dashboards — http://localhost:5601 (data view `go-avatar-logs*`)
+  - `Go Avatar / Overview` — HTTP traffic, latency, 429s, uploads, targets and runtime metrics
+  - `Go Avatar / Avatar Pipeline` — uploads, processing status/duration, outbox and recent OpenSearch logs
+- OpenSearch Dashboards — http://localhost:5601 (`Go Avatar / Logs` dashboard, data view `go-avatar-logs*`, saved search `Go Avatar Errors`)
 - OpenSearch — http://localhost:9200 (index `go-avatar-logs`)
 - Alertmanager — http://localhost:9093; firing alerts are POSTed to the `alert-webhook` service and printed in `podman compose logs alert-webhook`
 
-Logs are JSON on stdout with `trace_id`/`span_id` and are also shipped via OTLP to the collector and indexed in OpenSearch. Prometheus rules cover service availability, 5xx ratio, p95 latency, avatar processing errors, and outbox failures.
+Logs are JSON on stdout with `trace_id`/`span_id` and are also shipped via OTLP to the collector and indexed in OpenSearch. The `opensearch-init` service imports the index pattern, visualizations, saved search, and dashboard idempotently. Grafana uses the provisioned `OpenSearch` Elasticsearch-compatible datasource for the recent logs panel. Prometheus rules cover service availability, 5xx ratio, p95 latency, avatar processing errors, and outbox failures.
 
 
 ```sh
