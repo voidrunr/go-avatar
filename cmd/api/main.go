@@ -113,8 +113,17 @@ func main() {
 
 	authSvc := service.NewAuthService(store, cfg.JWTSecret, cfg.JWTTTL)
 	avatarSvc := service.NewAvatarService(store, store, st, cache, store)
-	limiter := valkey.NewLimiter(cache, cfg.RateLimitRPS, time.Minute)
-	handler := httptransport.New(authSvc, avatarSvc, log, cfg.UploadMaxBytes, limiter.Middleware, cfg.CookieSecure, cfg.JWTTTL)
+	limiter := valkey.NewLimiter(cache, cfg.RateLimitRPS, cfg.RateLimitBurst)
+	ready := func(ctx context.Context) error {
+		if err := store.Pool.Ping(ctx); err != nil {
+			return err
+		}
+		if err := st.Health(ctx); err != nil {
+			return err
+		}
+		return pub.Health(ctx)
+	}
+	handler := httptransport.New(authSvc, avatarSvc, log, cfg.UploadMaxBytes, limiter.Middleware, cfg.CookieSecure, cfg.JWTTTL, ready)
 
 	mux := http.NewServeMux()
 	mux.Handle("/", handler.Routes())

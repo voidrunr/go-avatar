@@ -64,19 +64,14 @@ func main() {
 		os.Exit(1)
 	}
 
-	consumer, err := rabbitmq.NewConsumer(cfg.RabbitURL, cfg.RabbitQueue, log)
-	if err != nil {
-		log.Error("init consumer", "err", err)
-		os.Exit(1)
-	}
-	defer func() { _ = consumer.Close() }()
+	consumer := rabbitmq.NewConsumer(cfg.RabbitURL, cfg.RabbitQueue, log)
 
 	worker := service.NewWorker(store, store, st, log)
 	tracer := otel.Tracer(cfg.ServiceName)
 	handle := func(ctx context.Context, body []byte) error {
 		ctx, span := tracer.Start(ctx, "worker.process_avatar")
 		defer span.End()
-		err := worker.Handle(ctx, body)
+		err := worker.HandleWithRetry(ctx, body, 3)
 		telemetry.RecordSpanError(span, err)
 		return err
 	}

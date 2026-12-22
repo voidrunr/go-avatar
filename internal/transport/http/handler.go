@@ -27,9 +27,10 @@ type Handler struct {
 	rateLimit    func(http.Handler) http.Handler
 	cookieSecure bool
 	cookieTTL    time.Duration
+	ready        func(context.Context) error
 }
 
-func New(auth *service.AuthService, avatars *service.AvatarService, log *slog.Logger, maxUpload int64, rl func(http.Handler) http.Handler, cookieSecure bool, cookieTTL time.Duration) *Handler {
+func New(auth *service.AuthService, avatars *service.AvatarService, log *slog.Logger, maxUpload int64, rl func(http.Handler) http.Handler, cookieSecure bool, cookieTTL time.Duration, ready func(context.Context) error) *Handler {
 	if maxUpload <= 0 {
 		maxUpload = 5 << 20
 	}
@@ -39,7 +40,10 @@ func New(auth *service.AuthService, avatars *service.AvatarService, log *slog.Lo
 	if cookieTTL <= 0 {
 		cookieTTL = 24 * time.Hour
 	}
-	return &Handler{auth: auth, avatars: avatars, log: log, maxUpload: maxUpload, rateLimit: rl, cookieSecure: cookieSecure, cookieTTL: cookieTTL}
+	if ready == nil {
+		ready = func(context.Context) error { return nil }
+	}
+	return &Handler{auth: auth, avatars: avatars, log: log, maxUpload: maxUpload, rateLimit: rl, cookieSecure: cookieSecure, cookieTTL: cookieTTL, ready: ready}
 }
 
 type ctxUserIDKey struct{}
@@ -47,7 +51,7 @@ type ctxUserIDKey struct{}
 func (h *Handler) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", h.healthz)
-	mux.HandleFunc("GET /readyz", h.healthz)
+	mux.HandleFunc("GET /readyz", h.readyz)
 	mux.Handle("POST /api/user/register", h.rateLimit(http.HandlerFunc(h.register)))
 	mux.Handle("POST /api/user/login", h.rateLimit(http.HandlerFunc(h.login)))
 	mux.Handle("GET /api/user/me", h.authMiddleware(http.HandlerFunc(h.me)))
@@ -65,6 +69,17 @@ func (h *Handler) Routes() http.Handler {
 }
 
 func (h *Handler) healthz(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (h *Handler) readyz(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	if err := h.ready(ctx); err != nil {
+		h.log.Debug("readyz failed", "err", err)
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 

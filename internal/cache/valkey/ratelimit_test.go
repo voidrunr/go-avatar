@@ -9,23 +9,26 @@ import (
 	"time"
 )
 
-type fakeCounter struct {
-	n      int64
-	err    error
-	key    string
-	window time.Duration
+type fakeAllower struct {
+	allowed    bool
+	retryAfter time.Duration
+	err        error
+	key        string
+	rps        int
+	burst      int
 }
 
-func (f *fakeCounter) Incr(_ context.Context, key string, window time.Duration) (int64, error) {
+func (f *fakeAllower) Allow(_ context.Context, key string, rps int, burst int, _ time.Time) (bool, time.Duration, error) {
 	f.key = key
-	f.window = window
-	return f.n, f.err
+	f.rps = rps
+	f.burst = burst
+	return f.allowed, f.retryAfter, f.err
 }
 
 func TestNewLimiterDefaults(t *testing.T) {
 	t.Parallel()
 	limiter := NewLimiter(nil, 0, 0)
-	if limiter.limit != 10 || limiter.window != time.Minute {
+	if limiter.rps != 10 || limiter.burst != 10 {
 		t.Fatalf("limiter=%+v", limiter)
 	}
 }
@@ -36,8 +39,8 @@ func TestLimiterMiddleware(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 
-	counter := &fakeCounter{n: 3}
-	limiter := NewLimiter(counter, 3, 5*time.Second)
+	allower := &fakeAllower{allowed: true}
+	limiter := NewLimiter(allower, 3, 5)
 	req := httptest.NewRequest(http.MethodGet, "/api/avatars", nil)
 	req.RemoteAddr = "203.0.113.7:1234"
 	rec := httptest.NewRecorder()
@@ -45,23 +48,23 @@ func TestLimiterMiddleware(t *testing.T) {
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("allowed status=%d", rec.Code)
 	}
-	if counter.key != "rl:203.0.113.7:/api/avatars" || counter.window != 5*time.Second {
-		t.Fatalf("counter=%+v", counter)
+	if allower.key != "rl:tb:203.0.113.7:/api/avatars" || allower.rps != 3 || allower.burst != 5 {
+		t.Fatalf("allower=%+v", allower)
 	}
 
-	counter = &fakeCounter{n: 4}
-	limiter = NewLimiter(counter, 3, 5*time.Second)
+	allower = &fakeAllower{allowed: false, retryAfter: 1500 * time.Millisecond}
+	limiter = NewLimiter(allower, 3, 5)
 	rec = httptest.NewRecorder()
 	limiter.Middleware(next).ServeHTTP(rec, req)
 	if rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("blocked status=%d", rec.Code)
 	}
-	if rec.Header().Get("Retry-After") != "60" {
+	if rec.Header().Get("Retry-After") != "2" {
 		t.Fatalf("retry-after=%q", rec.Header().Get("Retry-After"))
 	}
 
-	counter = &fakeCounter{err: errors.New("valkey down")}
-	limiter = NewLimiter(counter, 1, time.Second)
+	allower = &fakeAllower{err: errors.New("valkey down")}
+	limiter = NewLimiter(allower, 1, 1)
 	rec = httptest.NewRecorder()
 	limiter.Middleware(next).ServeHTTP(rec, req)
 	if rec.Code != http.StatusNoContent {

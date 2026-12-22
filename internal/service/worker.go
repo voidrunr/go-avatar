@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -38,10 +39,10 @@ func NewWorker(avatars WorkerAvatarRepo, processed ProcessedRepo, store WorkerSt
 func (w *Worker) Handle(ctx context.Context, payload []byte) error {
 	var p domain.AvatarUploadedPayload
 	if err := json.Unmarshal(payload, &p); err != nil {
-		return fmt.Errorf("decode payload: %w", err)
+		return fmt.Errorf("%w: decode payload: %w", domain.ErrPermanent, err)
 	}
 	if p.EventID == "" || p.AvatarID == "" || p.OriginalKey == "" {
-		return fmt.Errorf("invalid payload")
+		return fmt.Errorf("%w: invalid payload", domain.ErrPermanent)
 	}
 
 	done, err := w.processed.IsProcessedEvent(ctx, p.EventID)
@@ -59,17 +60,19 @@ func (w *Worker) Handle(ctx context.Context, payload []byte) error {
 
 	data, _, err := w.store.Get(ctx, p.OriginalKey)
 	if err != nil {
-		_ = w.avatars.UpdateAvatarStatus(ctx, p.AvatarID, domain.AvatarStatusFailed, "", err.Error())
+		if errors.Is(err, domain.ErrNotFound) {
+			_ = w.avatars.UpdateAvatarStatus(ctx, p.AvatarID, domain.AvatarStatusFailed, "", err.Error())
+			return fmt.Errorf("%w: get original: %w", domain.ErrPermanent, err)
+		}
 		return fmt.Errorf("get original: %w", err)
 	}
 	processed, ct, ext, err := ProcessAvatar(data, p.ContentType)
 	if err != nil {
 		_ = w.avatars.UpdateAvatarStatus(ctx, p.AvatarID, domain.AvatarStatusFailed, "", err.Error())
-		return fmt.Errorf("process avatar: %w", err)
+		return fmt.Errorf("%w: process avatar: %w", domain.ErrPermanent, err)
 	}
 	processedKey := fmt.Sprintf("avatars/%s/%s/processed%s", p.UserID, p.AvatarID, ext)
 	if err := w.store.Put(ctx, processedKey, ct, processed); err != nil {
-		_ = w.avatars.UpdateAvatarStatus(ctx, p.AvatarID, domain.AvatarStatusFailed, "", err.Error())
 		return fmt.Errorf("put processed: %w", err)
 	}
 	if err := w.avatars.UpdateAvatarStatus(ctx, p.AvatarID, domain.AvatarStatusReady, processedKey, ""); err != nil {
@@ -83,18 +86,23 @@ func (w *Worker) Handle(ctx context.Context, payload []byte) error {
 }
 
 func (w *Worker) HandleWithRetry(ctx context.Context, payload []byte, maxAttempts int) error {
+	if maxAttempts <= 0 {
+		maxAttempts = 1
+	}
 	var err error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		err = w.Handle(ctx, payload)
 		if err == nil {
 			return nil
 		}
-		if attempt < maxAttempts {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Duration(attempt) * 200 * time.Millisecond):
-			}
+		if errors.Is(err, domain.ErrPermanent) || ctx.Err() != nil || attempt == maxAttempts {
+			return err
+		}
+		backoff := time.Duration(1<<(attempt-1)) * 200 * time.Millisecond
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
 		}
 	}
 	return err
