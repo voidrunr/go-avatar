@@ -9,6 +9,7 @@ import (
 
 type Config struct {
 	RunAddress       string
+	MetricsAddress   string
 	DatabaseURI      string
 	JWTSecret        string
 	JWTTTL           time.Duration
@@ -36,6 +37,7 @@ type Config struct {
 
 const (
 	EnvRunAddress       = "RUN_ADDRESS"
+	EnvMetricsAddress   = "METRICS_ADDR"
 	EnvDatabaseURI      = "DATABASE_URI"
 	EnvJWTSecret        = "JWT_SECRET"
 	EnvJWTTTL           = "JWT_TTL"
@@ -117,6 +119,7 @@ func Load(parseArgs bool) Config {
 	}
 	return Config{
 		RunAddress:       envOr(EnvRunAddress, *runAddr),
+		MetricsAddress:   envOr(EnvMetricsAddress, ":9091"),
 		DatabaseURI:      envOr(EnvDatabaseURI, *dbURI),
 		JWTSecret:        envOr(EnvJWTSecret, "dev-secret-change-me"),
 		JWTTTL:           envDuration(EnvJWTTTL, 24*time.Hour),

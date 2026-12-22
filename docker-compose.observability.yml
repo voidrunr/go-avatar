@@ -15,6 +15,7 @@ services:
       retries: 20
     depends_on:
       - jaeger
+      - opensearch
 
   jaeger:
     image: docker.io/jaegertracing/all-in-one:1.67.0
@@ -28,11 +29,59 @@ services:
       timeout: 3s
       retries: 20
 
+  opensearch:
+    image: docker.io/opensearchproject/opensearch:2.19.1
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"
+      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
+    volumes:
+      - opensearchdata:/usr/share/opensearch/data
+    ports:
+      - "9200:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9200/_cluster/health >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 40
+
+  opensearch-dashboards:
+    image: docker.io/opensearchproject/opensearch-dashboards:2.19.1
+    environment:
+      OPENSEARCH_HOSTS: '["http://opensearch:9200"]'
+      DISABLE_SECURITY_DASHBOARDS_PLUGIN: "true"
+    ports:
+      - "5601:5601"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:5601/api/status >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 40
+    depends_on:
+      opensearch:
+        condition: service_healthy
+
+  opensearch-init:
+    image: docker.io/curlimages/curl:8.12.1
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        until code=$$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+          -H 'osd-xsrf: true' -H 'Content-Type: application/json' \
+          http://opensearch-dashboards:5601/api/saved_objects/index-pattern/go-avatar-logs \
+          -d '{"attributes":{"title":"go-avatar-logs*","timeFieldName":"@timestamp"}}'); \
+          [ "$$code" = "200" ] || [ "$$code" = "409" ]; do sleep 3; done
+    depends_on:
+      opensearch-dashboards:
+        condition: service_healthy
+    restart: "no"
+
   prometheus:
     image: docker.io/prom/prometheus:v3.6.0
     command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus"]
     volumes:
       - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro,Z
+      - ./observability/alerts.yml:/etc/prometheus/alerts.yml:ro,Z
       - promdata:/prometheus
     ports:
       - "9091:9090"
@@ -41,6 +90,41 @@ services:
       interval: 10s
       timeout: 3s
       retries: 20
+    depends_on:
+      - alertmanager
+
+  alertmanager:
+    image: docker.io/prom/alertmanager:v0.27.0
+    command: ["--config.file=/etc/alertmanager/alertmanager.yml", "--storage.path=/alertmanager"]
+    volumes:
+      - ./observability/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro,Z
+      - alertmanagerdata:/alertmanager
+    ports:
+      - "9093:9093"
+    depends_on:
+      - alert-webhook
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:9093/-/healthy >/dev/null"]
+      interval: 10s
+      timeout: 3s
+      retries: 20
+
+  alert-webhook:
+    image: docker.io/library/python:3.12-alpine
+    command:
+      - python
+      - -c
+      - |
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        class H(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get('Content-Length', '0'))
+                print(self.rfile.read(n).decode(), flush=True)
+                self.send_response(200)
+                self.end_headers()
+            def log_message(self, *args):
+                pass
+        HTTPServer(('0.0.0.0', 5001), H).serve_forever()
 
   grafana:
     image: docker.io/grafana/grafana:12.1.0
@@ -72,6 +156,7 @@ services:
 
   worker:
     environment:
+      METRICS_ADDR: ":9091"
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318}
       OTEL_EXPORTER_OTLP_INSECURE: ${OTEL_EXPORTER_OTLP_INSECURE:-true}
       SERVICE_NAME: ${SERVICE_NAME:-go-avatar-worker}
@@ -80,3 +165,5 @@ services:
 volumes:
   promdata:
   grafanadata:
+  opensearchdata:
+  alertmanagerdata:

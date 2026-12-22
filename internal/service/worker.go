@@ -9,6 +9,10 @@ import (
 	"time"
 
 	"github.com/voidrunr/go-avatar/internal/domain"
+	"github.com/voidrunr/go-avatar/internal/telemetry"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type ProcessedRepo interface {
@@ -30,13 +34,24 @@ type Worker struct {
 	processed ProcessedRepo
 	store     WorkerStore
 	log       *slog.Logger
+	metrics   *telemetry.Metrics
 }
 
-func NewWorker(avatars WorkerAvatarRepo, processed ProcessedRepo, store WorkerStore, log *slog.Logger) *Worker {
-	return &Worker{avatars: avatars, processed: processed, store: store, log: log}
+func NewWorker(avatars WorkerAvatarRepo, processed ProcessedRepo, store WorkerStore, log *slog.Logger, metrics ...*telemetry.Metrics) *Worker {
+	w := &Worker{avatars: avatars, processed: processed, store: store, log: log}
+	if len(metrics) > 0 {
+		w.metrics = metrics[0]
+	}
+	return w
 }
 
-func (w *Worker) Handle(ctx context.Context, payload []byte) error {
+func (w *Worker) Handle(ctx context.Context, payload []byte) (retErr error) {
+	started := time.Now()
+	defer func() {
+		if w.metrics != nil {
+			w.metrics.RecordAvatarProcessing(started, retErr)
+		}
+	}()
 	var p domain.AvatarUploadedPayload
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return fmt.Errorf("%w: decode payload: %w", domain.ErrPermanent, err)
@@ -50,7 +65,7 @@ func (w *Worker) Handle(ctx context.Context, payload []byte) error {
 		return fmt.Errorf("check processed: %w", err)
 	}
 	if done {
-		w.log.Info("skip duplicate event", "event_id", p.EventID, "avatar_id", p.AvatarID)
+		w.log.InfoContext(ctx, "skip duplicate event", "event_id", p.EventID, "avatar_id", p.AvatarID)
 		return nil
 	}
 
@@ -66,7 +81,15 @@ func (w *Worker) Handle(ctx context.Context, payload []byte) error {
 		}
 		return fmt.Errorf("get original: %w", err)
 	}
+	_, span := otel.Tracer("go-avatar/worker").Start(ctx, "image.process",
+		trace.WithAttributes(
+			attribute.String("avatar.id", p.AvatarID),
+			attribute.String("image.content_type", p.ContentType),
+			attribute.Int("image.bytes", len(data)),
+		),
+	)
 	processed, ct, ext, err := ProcessAvatar(data, p.ContentType)
+	span.End()
 	if err != nil {
 		_ = w.avatars.UpdateAvatarStatus(ctx, p.AvatarID, domain.AvatarStatusFailed, "", err.Error())
 		return fmt.Errorf("%w: process avatar: %w", domain.ErrPermanent, err)
@@ -81,7 +104,7 @@ func (w *Worker) Handle(ctx context.Context, payload []byte) error {
 	if _, err := w.processed.MarkProcessedEvent(ctx, p.EventID); err != nil {
 		return fmt.Errorf("mark processed: %w", err)
 	}
-	w.log.Info("avatar processed", "avatar_id", p.AvatarID, "event_id", p.EventID, "processed_key", processedKey)
+	w.log.InfoContext(ctx, "avatar processed", "avatar_id", p.AvatarID, "event_id", p.EventID, "processed_key", processedKey, "processed_bytes", len(processed))
 	return nil
 }
 
