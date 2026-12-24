@@ -1,6 +1,8 @@
 package telemetry
 
 import (
+	"context"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -14,6 +16,22 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+type DBPoolStats interface {
+	IdleConns() int32
+	AcquiredConns() int32
+	ConstructingConns() int32
+	TotalConns() int32
+	MaxConns() int32
+}
+
+type RuntimeMetricsSources struct {
+	DBStats       func() DBPoolStats
+	StorageUsage  func(context.Context) (int64, error)
+	Queue         string
+	QueueDepth    func(context.Context) (int, error)
+	RefreshPeriod time.Duration
+}
+
 type Metrics struct {
 	Registry                 *prometheus.Registry
 	HTTPRequests             *prometheus.CounterVec
@@ -22,6 +40,9 @@ type Metrics struct {
 	AvatarProcessingDuration prometheus.Histogram
 	OutboxPublished          prometheus.Counter
 	OutboxFailed             prometheus.Counter
+	StorageUsedBytes         prometheus.Gauge
+	DBPoolConnections        *prometheus.GaugeVec
+	RabbitMQQueueMessages    *prometheus.GaugeVec
 }
 
 func NewMetrics() *Metrics {
@@ -57,6 +78,18 @@ func NewMetrics() *Metrics {
 			Name: "outbox_events_failed_total",
 			Help: "Total number of outbox publish failures.",
 		}),
+		StorageUsedBytes: factory.NewGauge(prometheus.GaugeOpts{
+			Name: "storage_used_bytes",
+			Help: "Total number of bytes currently stored in object storage.",
+		}),
+		DBPoolConnections: factory.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "db_pool_connections",
+			Help: "Current number of database pool connections by state.",
+		}, []string{"state"}),
+		RabbitMQQueueMessages: factory.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "rabbitmq_queue_messages",
+			Help: "Current number of messages in RabbitMQ queues.",
+		}, []string{"queue"}),
 	}
 }
 
@@ -79,6 +112,68 @@ func (m *Metrics) HTTPMiddleware(next http.Handler) http.Handler {
 		m.HTTPRequests.WithLabelValues(r.Method, route, code).Inc()
 		m.HTTPDuration.WithLabelValues(r.Method, route, code).Observe(time.Since(started).Seconds())
 	})
+}
+
+func (m *Metrics) UpdateDBPoolStats(stats DBPoolStats) {
+	if stats == nil {
+		return
+	}
+	m.DBPoolConnections.WithLabelValues("idle").Set(float64(stats.IdleConns()))
+	m.DBPoolConnections.WithLabelValues("acquired").Set(float64(stats.AcquiredConns()))
+	m.DBPoolConnections.WithLabelValues("constructing").Set(float64(stats.ConstructingConns()))
+	m.DBPoolConnections.WithLabelValues("total").Set(float64(stats.TotalConns()))
+	m.DBPoolConnections.WithLabelValues("max").Set(float64(stats.MaxConns()))
+}
+
+func (m *Metrics) RunRuntimeMetrics(ctx context.Context, log *slog.Logger, sources RuntimeMetricsSources) {
+	period := sources.RefreshPeriod
+	if period <= 0 {
+		period = 10 * time.Second
+	}
+	m.RefreshRuntimeMetrics(ctx, log, sources)
+	ticker := time.NewTicker(period)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.RefreshRuntimeMetrics(ctx, log, sources)
+		}
+	}
+}
+
+func (m *Metrics) RefreshRuntimeMetrics(ctx context.Context, log *slog.Logger, sources RuntimeMetricsSources) {
+	if log == nil {
+		log = slog.Default()
+	}
+	if sources.DBStats != nil {
+		m.UpdateDBPoolStats(sources.DBStats())
+	}
+	if sources.StorageUsage != nil {
+		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		used, err := sources.StorageUsage(probeCtx)
+		cancel()
+		if err != nil {
+			if ctx.Err() == nil {
+				log.WarnContext(ctx, "collect storage usage", "err", err)
+			}
+		} else {
+			m.StorageUsedBytes.Set(float64(used))
+		}
+	}
+	if sources.Queue != "" && sources.QueueDepth != nil {
+		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		depth, err := sources.QueueDepth(probeCtx)
+		cancel()
+		if err != nil {
+			if ctx.Err() == nil {
+				log.WarnContext(ctx, "collect rabbitmq queue depth", "queue", sources.Queue, "err", err)
+			}
+		} else {
+			m.RabbitMQQueueMessages.WithLabelValues(sources.Queue).Set(float64(depth))
+		}
+	}
 }
 
 func (m *Metrics) RecordAvatarProcessing(started time.Time, err error) {

@@ -37,21 +37,11 @@ type Worker struct {
 	metrics   *telemetry.Metrics
 }
 
-func NewWorker(avatars WorkerAvatarRepo, processed ProcessedRepo, store WorkerStore, log *slog.Logger, metrics ...*telemetry.Metrics) *Worker {
-	w := &Worker{avatars: avatars, processed: processed, store: store, log: log}
-	if len(metrics) > 0 {
-		w.metrics = metrics[0]
-	}
-	return w
+func NewWorker(avatars WorkerAvatarRepo, processed ProcessedRepo, store WorkerStore, log *slog.Logger, metrics *telemetry.Metrics) *Worker {
+	return &Worker{avatars: avatars, processed: processed, store: store, log: log, metrics: metrics}
 }
 
-func (w *Worker) Handle(ctx context.Context, payload []byte) (retErr error) {
-	started := time.Now()
-	defer func() {
-		if w.metrics != nil {
-			w.metrics.RecordAvatarProcessing(started, retErr)
-		}
-	}()
+func (w *Worker) Handle(ctx context.Context, payload []byte) error {
 	var p domain.AvatarUploadedPayload
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return fmt.Errorf("%w: decode payload: %w", domain.ErrPermanent, err)
@@ -81,15 +71,7 @@ func (w *Worker) Handle(ctx context.Context, payload []byte) (retErr error) {
 		}
 		return fmt.Errorf("get original: %w", err)
 	}
-	_, span := otel.Tracer("go-avatar/worker").Start(ctx, "image.process",
-		trace.WithAttributes(
-			attribute.String("avatar.id", p.AvatarID),
-			attribute.String("image.content_type", p.ContentType),
-			attribute.Int("image.bytes", len(data)),
-		),
-	)
-	processed, ct, ext, err := ProcessAvatar(data, p.ContentType)
-	span.End()
+	processed, ct, ext, err := processImage(ctx, data, p)
 	if err != nil {
 		_ = w.avatars.UpdateAvatarStatus(ctx, p.AvatarID, domain.AvatarStatusFailed, "", err.Error())
 		return fmt.Errorf("%w: process avatar: %w", domain.ErrPermanent, err)
@@ -108,7 +90,26 @@ func (w *Worker) Handle(ctx context.Context, payload []byte) (retErr error) {
 	return nil
 }
 
-func (w *Worker) HandleWithRetry(ctx context.Context, payload []byte, maxAttempts int) error {
+func processImage(ctx context.Context, data []byte, p domain.AvatarUploadedPayload) (processed []byte, ct, ext string, err error) {
+	ctx, span := otel.Tracer("go-avatar/worker").Start(ctx, "image.process",
+		trace.WithAttributes(
+			attribute.String("avatar.id", p.AvatarID),
+			attribute.String("image.content_type", p.ContentType),
+			attribute.Int("image.bytes", len(data)),
+		),
+	)
+	defer func() {
+		telemetry.RecordSpanError(trace.SpanFromContext(ctx), err)
+		span.End()
+	}()
+	return ProcessAvatar(data, p.ContentType)
+}
+
+func (w *Worker) HandleWithRetry(ctx context.Context, payload []byte, maxAttempts int) (retErr error) {
+	started := time.Now()
+	defer func() {
+		w.metrics.RecordAvatarProcessing(started, retErr)
+	}()
 	if maxAttempts <= 0 {
 		maxAttempts = 1
 	}

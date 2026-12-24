@@ -91,12 +91,12 @@ type credentialsRequest struct {
 func (h *Handler) register(w http.ResponseWriter, r *http.Request) {
 	var req credentialsRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		h.writeError(w, domain.ErrInvalidInput)
+		h.writeError(w, r, domain.ErrInvalidInput)
 		return
 	}
 	user, token, err := h.auth.Register(r.Context(), req.Login, req.Password)
 	if err != nil {
-		h.writeError(w, err)
+		h.writeError(w, r, err)
 		return
 	}
 	h.setAuthCookie(w, token)
@@ -107,12 +107,12 @@ func (h *Handler) register(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	var req credentialsRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		h.writeError(w, domain.ErrInvalidInput)
+		h.writeError(w, r, domain.ErrInvalidInput)
 		return
 	}
 	user, token, err := h.auth.Login(r.Context(), req.Login, req.Password)
 	if err != nil {
-		h.writeError(w, err)
+		h.writeError(w, r, err)
 		return
 	}
 	h.setAuthCookie(w, token)
@@ -123,7 +123,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) me(w http.ResponseWriter, r *http.Request) {
 	user, err := h.auth.GetUser(r.Context(), userIDFromContext(r.Context()))
 	if err != nil {
-		h.writeError(w, err)
+		h.writeError(w, r, err)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -139,7 +139,7 @@ func (h *Handler) uploadAvatar(w http.ResponseWriter, r *http.Request) {
 	userID := userIDFromContext(r.Context())
 	r.Body = http.MaxBytesReader(w, r.Body, h.maxUpload)
 	if err := r.ParseMultipartForm(h.maxUpload); err != nil {
-		h.writeError(w, domain.ErrInvalidInput)
+		h.writeError(w, r, domain.ErrInvalidInput)
 		return
 	}
 	file, header, err := r.FormFile("avatar")
@@ -147,7 +147,7 @@ func (h *Handler) uploadAvatar(w http.ResponseWriter, r *http.Request) {
 		file, header, err = r.FormFile("file")
 	}
 	if err != nil {
-		h.writeError(w, domain.ErrInvalidInput)
+		h.writeError(w, r, domain.ErrInvalidInput)
 		return
 	}
 	defer func() { _ = file.Close() }()
@@ -155,7 +155,7 @@ func (h *Handler) uploadAvatar(w http.ResponseWriter, r *http.Request) {
 	ct := header.Header.Get("Content-Type")
 	avatar, err := h.avatars.Upload(r.Context(), userID, header.Filename, ct, file, h.maxUpload)
 	if err != nil {
-		h.writeError(w, err)
+		h.writeError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, avatar)
@@ -164,7 +164,7 @@ func (h *Handler) uploadAvatar(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) listAvatars(w http.ResponseWriter, r *http.Request) {
 	list, err := h.avatars.List(r.Context(), userIDFromContext(r.Context()))
 	if err != nil {
-		h.writeError(w, err)
+		h.writeError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
@@ -173,7 +173,7 @@ func (h *Handler) listAvatars(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) getAvatar(w http.ResponseWriter, r *http.Request) {
 	a, err := h.avatars.Get(r.Context(), userIDFromContext(r.Context()), r.PathValue("id"))
 	if err != nil {
-		h.writeError(w, err)
+		h.writeError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, a)
@@ -182,7 +182,7 @@ func (h *Handler) getAvatar(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) getAvatarContent(w http.ResponseWriter, r *http.Request) {
 	b, ct, err := h.avatars.GetContent(r.Context(), userIDFromContext(r.Context()), r.PathValue("id"))
 	if err != nil {
-		h.writeError(w, err)
+		h.writeError(w, r, err)
 		return
 	}
 	w.Header().Set("Content-Type", ct)
@@ -195,7 +195,7 @@ func (h *Handler) getAvatarContent(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) getOriginalAvatarContent(w http.ResponseWriter, r *http.Request) {
 	b, ct, err := h.avatars.GetOriginalContent(r.Context(), userIDFromContext(r.Context()), r.PathValue("id"))
 	if err != nil {
-		h.writeError(w, err)
+		h.writeError(w, r, err)
 		return
 	}
 	w.Header().Set("Content-Type", ct)
@@ -207,7 +207,7 @@ func (h *Handler) getOriginalAvatarContent(w http.ResponseWriter, r *http.Reques
 
 func (h *Handler) deleteAvatar(w http.ResponseWriter, r *http.Request) {
 	if err := h.avatars.Delete(r.Context(), userIDFromContext(r.Context()), r.PathValue("id")); err != nil {
-		h.writeError(w, err)
+		h.writeError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -220,7 +220,7 @@ type shareLinkResponse struct {
 func (h *Handler) shareAvatar(w http.ResponseWriter, r *http.Request) {
 	path, err := h.avatars.Share(r.Context(), userIDFromContext(r.Context()), r.PathValue("id"))
 	if err != nil {
-		h.writeError(w, err)
+		h.writeError(w, r, err)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -229,7 +229,7 @@ func (h *Handler) shareAvatar(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) revokeAvatarShare(w http.ResponseWriter, r *http.Request) {
 	if err := h.avatars.RevokeShare(r.Context(), userIDFromContext(r.Context()), r.PathValue("id")); err != nil {
-		h.writeError(w, err)
+		h.writeError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -238,7 +238,7 @@ func (h *Handler) revokeAvatarShare(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) getSharedAvatarContent(w http.ResponseWriter, r *http.Request) {
 	b, ct, err := h.avatars.GetSharedContent(r.Context(), r.PathValue("token"))
 	if err != nil {
-		h.writeError(w, err)
+		h.writeError(w, r, err)
 		return
 	}
 	w.Header().Set("Content-Type", ct)
@@ -252,12 +252,12 @@ func (h *Handler) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cookie, err := r.Cookie(authCookieName)
 		if err != nil || cookie.Value == "" {
-			h.writeError(w, domain.ErrUnauthorized)
+			h.writeError(w, r, domain.ErrUnauthorized)
 			return
 		}
 		userID, err := h.auth.ParseToken(cookie.Value)
 		if err != nil {
-			h.writeError(w, err)
+			h.writeError(w, r, err)
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxUserIDKey{}, userID)))
@@ -309,7 +309,7 @@ func (sw *statusWriter) WriteHeader(code int) {
 	sw.ResponseWriter.WriteHeader(code)
 }
 
-func (h *Handler) writeError(w http.ResponseWriter, err error) {
+func (h *Handler) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	status := http.StatusInternalServerError
 	msg := "internal error"
 	switch {
@@ -343,7 +343,7 @@ func (h *Handler) writeError(w http.ResponseWriter, err error) {
 			status = http.StatusRequestEntityTooLarge
 			msg = "file too large"
 		} else {
-			h.log.Error("request error", "err", err)
+			h.log.ErrorContext(r.Context(), "request error", "status", status, "method", r.Method, "path", r.URL.Path, "err", err)
 		}
 	}
 	writeJSON(w, status, map[string]string{"error": msg})

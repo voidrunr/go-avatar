@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
+	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -43,5 +46,38 @@ func TestTracedPublisher(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(metrics.OutboxFailed); got != 1 {
 		t.Fatalf("failed=%v", got)
+	}
+}
+
+func TestWaitForAPI(t *testing.T) {
+	t.Parallel()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	t.Run("context canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := waitForAPI(ctx, make(chan error, 1), log); err != nil {
+			t.Fatalf("err=%v", err)
+		}
+	})
+
+	t.Run("server error", func(t *testing.T) {
+		want := errors.New("listen failed")
+		serverErr := make(chan error, 1)
+		serverErr <- want
+		if err := waitForAPI(context.Background(), serverErr, log); !errors.Is(err, want) {
+			t.Fatalf("err=%v", err)
+		}
+	})
+}
+
+func TestRunReturnsDatabaseSetupError(t *testing.T) {
+	t.Setenv("DATABASE_URI", "postgres://[::1")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("LOG_LEVEL", "error")
+
+	err := run()
+	if err == nil || !strings.Contains(err.Error(), "parse dsn") {
+		t.Fatalf("err=%v", err)
 	}
 }

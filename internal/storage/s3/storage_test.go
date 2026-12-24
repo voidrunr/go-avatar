@@ -2,9 +2,12 @@ package s3
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/minio/minio-go/v7"
 )
 
 func TestNew(t *testing.T) {
@@ -45,5 +48,53 @@ func TestPresignGet(t *testing.T) {
 	}
 	if !strings.Contains(url, "X-Amz-Signature") {
 		t.Fatalf("url=%q", url)
+	}
+}
+
+func TestUsage(t *testing.T) {
+	t.Parallel()
+	store := &Storage{
+		bucket: "avatars",
+		listObjects: func(_ context.Context, bucket string, opts minio.ListObjectsOptions) <-chan minio.ObjectInfo {
+			if bucket != "avatars" || !opts.Recursive {
+				t.Errorf("bucket=%q recursive=%v", bucket, opts.Recursive)
+			}
+			ch := make(chan minio.ObjectInfo, 3)
+			ch <- minio.ObjectInfo{Key: "a", Size: 10}
+			ch <- minio.ObjectInfo{Key: "b", Size: 32}
+			ch <- minio.ObjectInfo{Key: "c", Size: 8}
+			close(ch)
+			return ch
+		},
+	}
+	got, err := store.Usage(context.Background())
+	if err != nil {
+		t.Fatalf("usage: %v", err)
+	}
+	if got != 50 {
+		t.Fatalf("usage=%d want=50", got)
+	}
+}
+
+func TestUsageListError(t *testing.T) {
+	t.Parallel()
+	store := &Storage{
+		bucket: "avatars",
+		listObjects: func(context.Context, string, minio.ListObjectsOptions) <-chan minio.ObjectInfo {
+			ch := make(chan minio.ObjectInfo, 1)
+			ch <- minio.ObjectInfo{Err: errors.New("list failed")}
+			close(ch)
+			return ch
+		},
+	}
+	if _, err := store.Usage(context.Background()); err == nil || !strings.Contains(err.Error(), "list failed") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestUsageRequiresLister(t *testing.T) {
+	t.Parallel()
+	if _, err := (&Storage{}).Usage(context.Background()); err == nil {
+		t.Fatal("expected error")
 	}
 }

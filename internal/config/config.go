@@ -32,6 +32,7 @@ type Config struct {
 	OTLPEndpoint     string
 	OTelInsecure     bool
 	ServiceName      string
+	ServiceVersion   string
 	Environment      string
 }
 
@@ -60,6 +61,7 @@ const (
 	EnvOTLPEndpoint     = "OTEL_EXPORTER_OTLP_ENDPOINT"
 	EnvOTelInsecure     = "OTEL_EXPORTER_OTLP_INSECURE"
 	EnvServiceName      = "SERVICE_NAME"
+	EnvServiceVersion   = "SERVICE_VERSION"
 	EnvEnvironment      = "ENVIRONMENT"
 )
 
@@ -142,6 +144,7 @@ func Load(parseArgs bool) Config {
 		OTLPEndpoint:     os.Getenv(EnvOTLPEndpoint),
 		OTelInsecure:     envBool(EnvOTelInsecure, true),
 		ServiceName:      envOr(EnvServiceName, "go-avatar"),
+		ServiceVersion:   envOr(EnvServiceVersion, "dev"),
 		Environment:      envOr(EnvEnvironment, "dev"),
 	}
 }

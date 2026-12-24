@@ -99,9 +99,6 @@ func NewPublisher(url, queue string) (*Publisher, error) {
 }
 
 func (p *Publisher) Publish(ctx context.Context, event domain.OutboxEvent) error {
-	if event.TraceParent != "" {
-		ctx = telemetry.ExtractTraceParent(ctx, event.TraceParent)
-	}
 	ctx, span := otel.Tracer("go-avatar/queue/rabbitmq").Start(ctx, "rabbitmq.publish",
 		trace.WithSpanKind(trace.SpanKindProducer),
 		trace.WithAttributes(
@@ -173,30 +170,54 @@ func (p *Publisher) resetLocked() {
 func (p *Publisher) Health(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	_, err := p.probeLocked(ctx)
+	return err
+}
+
+func (p *Publisher) QueueDepth(ctx context.Context) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	q, err := p.probeLocked(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return q.Messages, nil
+}
+
+func (p *Publisher) probeLocked(ctx context.Context) (amqp.Queue, error) {
 	if err := p.ensure(ctx); err != nil {
-		return err
+		return amqp.Queue{}, err
 	}
 	conn := p.conn
-	done := make(chan error, 1)
+	done := make(chan struct {
+		q   amqp.Queue
+		err error
+	}, 1)
 	go func() {
 		ch, err := conn.Channel()
 		if err != nil {
-			done <- err
+			done <- struct {
+				q   amqp.Queue
+				err error
+			}{err: err}
 			return
 		}
 		defer func() { _ = ch.Close() }()
-		_, err = ch.QueueDeclarePassive(p.queue, true, false, false, false, nil)
-		done <- err
+		q, err := ch.QueueDeclarePassive(p.queue, true, false, false, false, nil)
+		done <- struct {
+			q   amqp.Queue
+			err error
+		}{q: q, err: err}
 	}()
 	select {
-	case err := <-done:
-		if err != nil {
+	case res := <-done:
+		if res.err != nil {
 			p.resetLocked()
 		}
-		return err
+		return res.q, res.err
 	case <-ctx.Done():
 		p.resetLocked()
-		return ctx.Err()
+		return amqp.Queue{}, ctx.Err()
 	}
 }
 
@@ -284,11 +305,11 @@ func (c *Consumer) consumeOnce(ctx context.Context, handler func(context.Context
 }
 
 func (c *Consumer) handleDelivery(ctx context.Context, ch *amqp.Channel, msg amqp.Delivery, handler func(context.Context, []byte) error) error {
-	hctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	traceCtx := ctx
 	if tp, ok := msg.Headers["traceparent"].(string); ok {
-		hctx = telemetry.ExtractTraceParent(hctx, tp)
+		traceCtx = telemetry.ExtractTraceParent(traceCtx, tp)
 	}
-	hctx, span := otel.Tracer("go-avatar/queue/rabbitmq").Start(hctx, "rabbitmq.consume",
+	traceCtx, span := otel.Tracer("go-avatar/queue/rabbitmq").Start(traceCtx, "rabbitmq.consume",
 		trace.WithSpanKind(trace.SpanKindConsumer),
 		trace.WithAttributes(
 			attribute.String("messaging.system", "rabbitmq"),
@@ -297,30 +318,38 @@ func (c *Consumer) handleDelivery(ctx context.Context, ch *amqp.Channel, msg amq
 			attribute.String("messaging.operation", "process"),
 		),
 	)
-	err := handler(hctx, msg.Body)
+	processCtx, cancel := context.WithTimeout(traceCtx, 30*time.Second)
+	err := handler(processCtx, msg.Body)
+	cancel()
 	telemetry.RecordSpanError(span, err)
 	span.End()
-	cancel()
 	if err == nil {
 		return msg.Ack(false)
 	}
 	if ctx.Err() != nil {
 		return msg.Nack(false, true)
 	}
+	return c.handleFailure(traceCtx, msg, err, func(traceCtx context.Context, queue string, msg amqp.Delivery, retry int, reason string) error {
+		return republish(traceCtx, ch, queue, msg, retry, reason)
+	})
+}
 
+type publishFunc func(context.Context, string, amqp.Delivery, int, string) error
+
+func (c *Consumer) handleFailure(traceCtx context.Context, msg amqp.Delivery, err error, publish publishFunc) error {
 	current := retryCount(msg.Headers)
 	next := current + 1
 	if errors.Is(err, domain.ErrPermanent) || next > len(retrySpecs) {
-		c.log.ErrorContext(ctx, "sending message to dlq", "message_id", msg.MessageId, "retry_count", current, "err", err)
-		if err := republish(ctx, ch, c.queue+dlqSuffix, msg, current, err.Error()); err != nil {
+		c.log.ErrorContext(traceCtx, "sending message to dlq", "message_id", msg.MessageId, "retry_count", current, "err", err)
+		if err := publish(traceCtx, c.queue+dlqSuffix, msg, current, err.Error()); err != nil {
 			_ = msg.Nack(false, true)
 			return fmt.Errorf("publish dlq: %w", err)
 		}
 		return msg.Ack(false)
 	}
 	spec := retrySpecs[next-1]
-	c.log.WarnContext(ctx, "retrying message", "message_id", msg.MessageId, "retry_count", next, "delay", spec.delay.String(), "err", err)
-	if err := republish(ctx, ch, c.queue+spec.suffix, msg, next, err.Error()); err != nil {
+	c.log.WarnContext(traceCtx, "retrying message", "message_id", msg.MessageId, "retry_count", next, "delay", spec.delay.String(), "err", err)
+	if err := publish(traceCtx, c.queue+spec.suffix, msg, next, err.Error()); err != nil {
 		_ = msg.Nack(false, true)
 		return fmt.Errorf("publish retry: %w", err)
 	}
@@ -334,6 +363,9 @@ func republish(ctx context.Context, ch *amqp.Channel, queue string, msg amqp.Del
 	}
 	headers[retryHeader] = int32(retry)
 	headers[reasonHeader] = reason
+	if traceParent := telemetry.InjectTraceParent(ctx); traceParent != "" {
+		headers["traceparent"] = traceParent
+	}
 	contentType := msg.ContentType
 	if contentType == "" {
 		contentType = "application/json"

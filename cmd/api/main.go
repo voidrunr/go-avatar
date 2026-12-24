@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -35,7 +37,6 @@ type tracedPublisher struct {
 }
 
 func (p tracedPublisher) Publish(ctx context.Context, event domain.OutboxEvent) error {
-	ctx = telemetry.ExtractTraceParent(ctx, event.TraceParent)
 	ctx, span := p.tracer.Start(ctx, "outbox.publish",
 		trace.WithSpanKind(trace.SpanKindProducer),
 	)
@@ -51,22 +52,29 @@ func (p tracedPublisher) Publish(ctx context.Context, event domain.OutboxEvent) 
 }
 
 func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "api:", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	cfg := config.Load(true)
 	baseLog := logger.New(os.Getenv("LOG_LEVEL"))
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	traceCfg := telemetry.TraceConfig{
-		Endpoint:    cfg.OTLPEndpoint,
-		Insecure:    cfg.OTelInsecure,
-		ServiceName: cfg.ServiceName,
-		Environment: cfg.Environment,
+	telemetryCfg := telemetry.Config{
+		Endpoint:       cfg.OTLPEndpoint,
+		Insecure:       cfg.OTelInsecure,
+		ServiceName:    cfg.ServiceName,
+		ServiceVersion: cfg.ServiceVersion,
+		Environment:    cfg.Environment,
 	}
-	shutdownTraces, err := telemetry.SetupTraces(ctx, traceCfg)
+	shutdownTraces, err := telemetry.SetupTraces(ctx, telemetryCfg)
 	if err != nil {
-		baseLog.Error("setup traces", "err", err)
-		os.Exit(1)
+		return fmt.Errorf("setup traces: %w", err)
 	}
 	defer func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -76,10 +84,9 @@ func main() {
 		}
 	}()
 
-	otlpLogHandler, shutdownLogs, err := telemetry.SetupLogs(ctx, traceCfg)
+	otlpLogHandler, shutdownLogs, err := telemetry.SetupLogs(ctx, telemetryCfg)
 	if err != nil {
-		baseLog.Error("setup logs", "err", err)
-		os.Exit(1)
+		return fmt.Errorf("setup logs: %w", err)
 	}
 	log := logger.NewWithOTLP(os.Getenv("LOG_LEVEL"), otlpLogHandler, cfg.ServiceName, cfg.Environment)
 	defer func() {
@@ -92,41 +99,54 @@ func main() {
 
 	store, err := postgres.New(ctx, cfg.DatabaseURI)
 	if err != nil {
-		log.Error("connect db", "err", err)
-		os.Exit(1)
+		log.ErrorContext(ctx, "connect db", "err", err)
+		return fmt.Errorf("connect db: %w", err)
 	}
 	defer store.Close()
 
 	if err := migrate.Run(ctx, store.Pool); err != nil {
-		log.Error("migrate", "err", err)
-		os.Exit(1)
+		log.ErrorContext(ctx, "migrate", "err", err)
+		return fmt.Errorf("migrate: %w", err)
 	}
 
 	st, err := s3store.New(cfg.S3Endpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.S3Bucket, cfg.S3Region, cfg.S3UseSSL, cfg.S3PublicEndpoint)
 	if err != nil {
-		log.Error("init s3", "err", err)
-		os.Exit(1)
+		log.ErrorContext(ctx, "init s3", "err", err)
+		return fmt.Errorf("init s3: %w", err)
 	}
 	if err := st.EnsureBucket(ctx); err != nil {
-		log.Error("ensure bucket", "err", err)
-		os.Exit(1)
+		log.ErrorContext(ctx, "ensure bucket", "err", err)
+		return fmt.Errorf("ensure bucket: %w", err)
 	}
 
 	cache, err := valkey.New(cfg.ValkeyAddr, cfg.ValkeyPassword, cfg.ValkeyDB)
 	if err != nil {
-		log.Error("init valkey", "err", err)
-		os.Exit(1)
+		log.ErrorContext(ctx, "init valkey", "err", err)
+		return fmt.Errorf("init valkey: %w", err)
 	}
 	defer cache.Close()
 
 	pub, err := rabbitmq.NewPublisher(cfg.RabbitURL, cfg.RabbitQueue)
 	if err != nil {
-		log.Error("init rabbit publisher", "err", err)
-		os.Exit(1)
+		log.ErrorContext(ctx, "init rabbit publisher", "err", err)
+		return fmt.Errorf("init rabbit publisher: %w", err)
 	}
 	defer func() { _ = pub.Close() }()
 
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	metrics := telemetry.NewMetrics()
+	metricsDone := make(chan struct{})
+	go func() {
+		defer close(metricsDone)
+		metrics.RunRuntimeMetrics(runCtx, log, telemetry.RuntimeMetricsSources{
+			DBStats:      func() telemetry.DBPoolStats { return store.Pool.Stat() },
+			StorageUsage: st.Usage,
+			Queue:        cfg.RabbitQueue,
+			QueueDepth:   pub.QueueDepth,
+		})
+	}()
 	tracer := otel.Tracer(cfg.ServiceName)
 
 	authSvc := service.NewAuthService(store, cfg.JWTSecret, cfg.JWTTTL)
@@ -163,19 +183,45 @@ func main() {
 
 	publisher := tracedPublisher{inner: pub, tracer: tracer, metrics: metrics}
 	outboxWorker := outbox.New(store, publisher, log, 2*time.Second, 20)
-	go outboxWorker.Run(ctx)
-
+	outboxDone := make(chan struct{})
 	go func() {
-		log.InfoContext(ctx, "api listening", "addr", cfg.RunAddress)
+		defer close(outboxDone)
+		outboxWorker.Run(runCtx)
+	}()
+
+	serverErr := make(chan error, 1)
+	go func() {
+		log.InfoContext(runCtx, "api listening", "addr", cfg.RunAddress)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Error("http server", "err", err)
-			stop()
+			serverErr <- fmt.Errorf("http server: %w", err)
 		}
 	}()
 
-	<-ctx.Done()
-	log.InfoContext(ctx, "shutting down api")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	_ = srv.Shutdown(shutdownCtx)
+	runErr := waitForAPI(ctx, serverErr, log)
+
+	cancel()
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer shutdownCancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.ErrorContext(shutdownCtx, "shutdown http server", "err", err)
+		if runErr == nil {
+			runErr = fmt.Errorf("shutdown http server: %w", err)
+		}
+	}
+
+	<-outboxDone
+	<-metricsDone
+	return runErr
+}
+
+func waitForAPI(ctx context.Context, serverErr <-chan error, log *slog.Logger) error {
+	select {
+	case <-ctx.Done():
+		log.InfoContext(ctx, "shutting down api")
+		return nil
+	case err := <-serverErr:
+		log.ErrorContext(ctx, "http server", "err", err)
+		return err
+	}
 }

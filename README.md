@@ -63,7 +63,10 @@ make up-obs
 Observability endpoints:
 
 - Jaeger UI — http://localhost:16686 (API → outbox → RabbitMQ → worker is one trace)
-- Prometheus — http://localhost:9091 (API `:8080/metrics`, worker `:9091/metrics`)
+- Prometheus UI — http://localhost:9091 (host port `9091` maps to Prometheus `:9090`)
+  - API metrics on the host — http://localhost:8080/metrics
+  - Worker metrics — `http://worker:9091/metrics` inside the Compose network only (scraped by Prometheus; not published on the host)
+  - Additional gauges — `storage_used_bytes`, `db_pool_connections{state="idle|acquired|constructing|total|max"}`, and `rabbitmq_queue_messages{queue="..."}`
 - Grafana — http://localhost:3001 (`admin` / `admin`)
   - `Go Avatar / Overview` — HTTP traffic, latency, 429s, uploads, targets and runtime metrics
   - `Go Avatar / Avatar Pipeline` — uploads, processing status/duration, outbox and recent OpenSearch logs
@@ -127,5 +130,5 @@ The main variables are:
 - `RABBITMQ_URL`, `RABBITMQ_QUEUE` — broker connection and queue name.
 - `VALKEY_ADDR`, `VALKEY_PASSWORD` — cache and rate limiter.
 - `RATE_LIMIT_RPS`, `RATE_LIMIT_BURST`, `UPLOAD_MAX_BYTES` — request limits.
-- `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_INSECURE`, `SERVICE_NAME`, `ENVIRONMENT` — telemetry
+- `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_INSECURE`, `SERVICE_NAME`, `SERVICE_VERSION`, `ENVIRONMENT` — telemetry (`SERVICE_VERSION` defaults to `dev`)
 - `METRICS_ADDR` — worker metrics/health listen address, default `:9091`

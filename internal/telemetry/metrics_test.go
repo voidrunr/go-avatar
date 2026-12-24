@@ -1,6 +1,10 @@
 package telemetry
 
 import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -8,6 +12,9 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 func TestRouteLabel(t *testing.T) {
@@ -88,5 +95,175 @@ func TestMetricsHandlerExposesGoMetrics(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "go_goroutines") {
 		t.Fatal("go collector metrics missing")
+	}
+}
+
+func TestRecordSpanError(t *testing.T) {
+	t.Parallel()
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	tracer := provider.Tracer("test")
+
+	_, span := tracer.Start(context.Background(), "nil-error")
+	RecordSpanError(span, nil)
+	span.End()
+	ended := recorder.Ended()
+	if len(ended) != 1 {
+		t.Fatalf("ended spans=%d", len(ended))
+	}
+	if ended[0].Status().Code != codes.Unset {
+		t.Fatalf("nil error status=%v", ended[0].Status().Code)
+	}
+
+	want := errors.New("process failed")
+	_, span = tracer.Start(context.Background(), "error")
+	RecordSpanError(span, want)
+	span.End()
+	ended = recorder.Ended()
+	if len(ended) != 2 {
+		t.Fatalf("ended spans=%d", len(ended))
+	}
+	if ended[1].Status().Code != codes.Error || ended[1].Status().Description != want.Error() {
+		t.Fatalf("error status=%v description=%q", ended[1].Status().Code, ended[1].Status().Description)
+	}
+	if len(ended[1].Events()) != 1 {
+		t.Fatalf("error events=%d", len(ended[1].Events()))
+	}
+}
+
+func TestStatusRecorder(t *testing.T) {
+	t.Parallel()
+	rec := httptest.NewRecorder()
+	recorder := &statusRecorder{ResponseWriter: rec, status: http.StatusOK}
+	if recorder.Unwrap() != rec {
+		t.Fatal("Unwrap did not return underlying writer")
+	}
+
+	recorder.WriteHeader(http.StatusCreated)
+	recorder.WriteHeader(http.StatusInternalServerError)
+	if recorder.status != http.StatusCreated || rec.Code != http.StatusCreated {
+		t.Fatalf("status=%d code=%d", recorder.status, rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	recorder = &statusRecorder{ResponseWriter: rec, status: http.StatusOK}
+	if _, err := recorder.Write([]byte("ok")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if recorder.status != http.StatusOK || rec.Code != http.StatusOK || rec.Body.String() != "ok" {
+		t.Fatalf("status=%d code=%d body=%q", recorder.status, rec.Code, rec.Body.String())
+	}
+}
+
+type fakeDBPoolStats struct {
+	idle, acquired, constructing, total, max int32
+}
+
+func (s fakeDBPoolStats) IdleConns() int32         { return s.idle }
+func (s fakeDBPoolStats) AcquiredConns() int32     { return s.acquired }
+func (s fakeDBPoolStats) ConstructingConns() int32 { return s.constructing }
+func (s fakeDBPoolStats) TotalConns() int32        { return s.total }
+func (s fakeDBPoolStats) MaxConns() int32          { return s.max }
+
+func TestRefreshRuntimeMetrics(t *testing.T) {
+	t.Parallel()
+	metrics := NewMetrics()
+	sources := RuntimeMetricsSources{
+		DBStats: func() DBPoolStats {
+			return fakeDBPoolStats{idle: 2, acquired: 3, constructing: 1, total: 6, max: 10}
+		},
+		StorageUsage: func(ctx context.Context) (int64, error) {
+			if ctx.Err() != nil {
+				t.Fatal("storage context canceled")
+			}
+			return 4096, nil
+		},
+		Queue: "avatars",
+		QueueDepth: func(context.Context) (int, error) {
+			return 7, nil
+		},
+	}
+	metrics.RefreshRuntimeMetrics(context.Background(), slog.New(slog.NewTextHandler(io.Discard, nil)), sources)
+
+	for state, want := range map[string]float64{"idle": 2, "acquired": 3, "constructing": 1, "total": 6, "max": 10} {
+		if got := testutil.ToFloat64(metrics.DBPoolConnections.WithLabelValues(state)); got != want {
+			t.Fatalf("state=%s got=%v want=%v", state, got, want)
+		}
+	}
+	if got := testutil.ToFloat64(metrics.StorageUsedBytes); got != 4096 {
+		t.Fatalf("storage=%v", got)
+	}
+	if got := testutil.ToFloat64(metrics.RabbitMQQueueMessages.WithLabelValues("avatars")); got != 7 {
+		t.Fatalf("queue=%v", got)
+	}
+}
+
+func TestRefreshRuntimeMetricsHandlesErrors(t *testing.T) {
+	t.Parallel()
+	metrics := NewMetrics()
+	sources := RuntimeMetricsSources{
+		StorageUsage: func(context.Context) (int64, error) {
+			return 0, errors.New("s3 down")
+		},
+		Queue: "avatars",
+		QueueDepth: func(context.Context) (int, error) {
+			return 0, errors.New("broker down")
+		},
+	}
+	metrics.RefreshRuntimeMetrics(context.Background(), nil, sources)
+	metrics.UpdateDBPoolStats(nil)
+
+	if got := testutil.ToFloat64(metrics.StorageUsedBytes); got != 0 {
+		t.Fatalf("storage=%v", got)
+	}
+	if got := testutil.ToFloat64(metrics.RabbitMQQueueMessages.WithLabelValues("avatars")); got != 0 {
+		t.Fatalf("queue=%v", got)
+	}
+}
+
+func TestRefreshRuntimeMetricsSkipsCanceledLogs(t *testing.T) {
+	t.Parallel()
+	metrics := NewMetrics()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	metrics.RefreshRuntimeMetrics(ctx, slog.New(slog.NewTextHandler(io.Discard, nil)), RuntimeMetricsSources{
+		StorageUsage: func(ctx context.Context) (int64, error) {
+			return 0, ctx.Err()
+		},
+		Queue: "avatars",
+		QueueDepth: func(ctx context.Context) (int, error) {
+			return 0, ctx.Err()
+		},
+	})
+}
+
+func TestRunRuntimeMetricsStopsOnCancel(t *testing.T) {
+	t.Parallel()
+	metrics := NewMetrics()
+	ctx, cancel := context.WithCancel(context.Background())
+	called := make(chan struct{}, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		metrics.RunRuntimeMetrics(ctx, nil, RuntimeMetricsSources{
+			StorageUsage: func(context.Context) (int64, error) {
+				select {
+				case called <- struct{}{}:
+				default:
+				}
+				return 1, nil
+			},
+		})
+	}()
+	select {
+	case <-called:
+	case <-time.After(time.Second):
+		t.Fatal("initial refresh did not run")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("runtime metrics loop did not stop")
 	}
 }
