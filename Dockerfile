@@ -19,7 +19,7 @@ RUN apk add --no-cache ca-certificates tzdata
 COPY --from=build /out/worker /usr/local/bin/worker
 ENTRYPOINT ["/usr/local/bin/worker"]
 
-FROM docker.io/library/node:22-alpine AS web-build
+FROM docker.io/library/node:26-alpine AS web-build
 WORKDIR /app
 COPY web/package.json web/package-lock.json* ./
 RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
