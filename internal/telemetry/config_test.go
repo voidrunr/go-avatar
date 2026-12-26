@@ -20,8 +20,11 @@ func TestNewResourceUsesConfiguredServiceVersion(t *testing.T) {
 	if attrs["service.version"] != "1.2.3" {
 		t.Fatalf("service.version=%q", attrs["service.version"])
 	}
-	if attrs["deployment.environment"] != "test" {
-		t.Fatalf("deployment.environment=%q", attrs["deployment.environment"])
+	if attrs["deployment.environment.name"] != "test" {
+		t.Fatalf("deployment.environment.name=%q", attrs["deployment.environment.name"])
+	}
+	if res.SchemaURL() != "https://opentelemetry.io/schemas/1.37.0" {
+		t.Fatalf("schema=%q", res.SchemaURL())
 	}
 }
 

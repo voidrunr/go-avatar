@@ -3,8 +3,8 @@ package telemetry
 import (
 	"context"
 
-	"go.opentelemetry.io/otel/attribute"
 	sdkresource "go.opentelemetry.io/otel/sdk/resource"
+	semconv "go.opentelemetry.io/otel/semconv/v1.37.0"
 )
 
 type Config struct {
@@ -33,9 +33,9 @@ func resolveServiceVersion(version string) string {
 
 func newResource(cfg Config) *sdkresource.Resource {
 	return sdkresource.NewWithAttributes(
-		"",
-		attribute.String("service.name", resolveServiceName(cfg.ServiceName)),
-		attribute.String("service.version", resolveServiceVersion(cfg.ServiceVersion)),
-		attribute.String("deployment.environment", cfg.Environment),
+		semconv.SchemaURL,
+		semconv.ServiceName(resolveServiceName(cfg.ServiceName)),
+		semconv.ServiceVersion(resolveServiceVersion(cfg.ServiceVersion)),
+		semconv.DeploymentEnvironmentName(cfg.Environment),
 	)
 }

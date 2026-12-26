@@ -13,6 +13,9 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/voidrunr/go-avatar/internal/domain"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -84,6 +87,16 @@ func (h *captureLogHandler) Handle(ctx context.Context, record slog.Record) erro
 }
 func (h *captureLogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h *captureLogHandler) WithGroup(string) slog.Handler      { return h }
+
+func useCompositePropagator(t *testing.T) {
+	t.Helper()
+	previous := otel.GetTextMapPropagator()
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+		propagation.TraceContext{},
+		propagation.Baggage{},
+	))
+	t.Cleanup(func() { otel.SetTextMapPropagator(previous) })
+}
 
 func traceTestContext(t *testing.T) (context.Context, trace.TraceID, trace.SpanID) {
 	t.Helper()
@@ -217,7 +230,90 @@ func TestHandleFailureRequeuesOnPublishError(t *testing.T) {
 	}
 }
 
+func TestRepublishHeadersCopiesAndPropagatesTrace(t *testing.T) {
+	useCompositePropagator(t)
+	ctx, traceID, spanID := traceTestContext(t)
+	original := amqp.Table{"existing": "value", "traceparent": "stale"}
+
+	headers := republishHeaders(ctx, original, 2, "failed")
+	if _, ok := original[retryHeader]; ok {
+		t.Fatal("original headers mutated")
+	}
+	if _, ok := original[reasonHeader]; ok {
+		t.Fatal("original headers mutated")
+	}
+	if headers["existing"] != "value" || headers[retryHeader] != int32(2) || headers[reasonHeader] != "failed" {
+		t.Fatalf("headers=%v", headers)
+	}
+	if got, want := headers["traceparent"], fmt.Sprintf("00-%s-%s-01", traceID, spanID); got != want {
+		t.Fatalf("traceparent=%v want=%s", got, want)
+	}
+
+	noTrace := republishHeaders(context.Background(), original, 1, "failed")
+	if _, ok := noTrace["traceparent"]; ok {
+		t.Fatalf("unexpected traceparent=%v", noTrace["traceparent"])
+	}
+}
+
+type fakeMessagePublisher struct {
+	err     error
+	publish amqp.Publishing
+	queue   string
+}
+
+func (f *fakeMessagePublisher) PublishWithContext(_ context.Context, _ string, queue string, _, _ bool, msg amqp.Publishing) error {
+	f.queue = queue
+	f.publish = msg
+	return f.err
+}
+
+func TestRepublishCreatesProducerSpanAndRecordsError(t *testing.T) {
+	useCompositePropagator(t)
+	previous := otel.GetTracerProvider()
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previous)
+		_ = provider.Shutdown(context.Background())
+	})
+
+	ctx, traceID, _ := traceTestContext(t)
+	publishErr := errors.New("publish failed")
+	publisher := &fakeMessagePublisher{err: publishErr}
+	msg := amqp.Delivery{MessageId: "m6", Headers: amqp.Table{"existing": "value"}}
+	err := republish(ctx, publisher, "avatars.retry.5s", msg, 1, "failed")
+	if !errors.Is(err, publishErr) {
+		t.Fatalf("err=%v", err)
+	}
+	if publisher.queue != "avatars.retry.5s" || publisher.publish.MessageId != "m6" {
+		t.Fatalf("queue=%q message=%q", publisher.queue, publisher.publish.MessageId)
+	}
+	if publisher.publish.Headers[retryHeader] != int32(1) || publisher.publish.Headers[reasonHeader] != "failed" {
+		t.Fatalf("headers=%v", publisher.publish.Headers)
+	}
+	if _, ok := publisher.publish.Headers["traceparent"]; !ok {
+		t.Fatal("missing traceparent")
+	}
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("spans=%d", len(spans))
+	}
+	span := spans[0]
+	if span.SpanKind() != trace.SpanKindProducer || span.SpanContext().TraceID() != traceID || span.Status().Code != codes.Error {
+		t.Fatalf("kind=%v trace=%s status=%v", span.SpanKind(), span.SpanContext().TraceID(), span.Status())
+	}
+	attrs := make(map[attribute.Key]attribute.Value)
+	for _, attr := range span.Attributes() {
+		attrs[attr.Key] = attr.Value
+	}
+	if attrs["messaging.destination.name"].AsString() != "avatars.retry.5s" || attrs["messaging.operation"].AsString() != "publish" {
+		t.Fatalf("attrs=%v", attrs)
+	}
+}
+
 func TestHandleDeliveryCreatesConsumerSpan(t *testing.T) {
+	useCompositePropagator(t)
 	previous := otel.GetTracerProvider()
 	recorder := tracetest.NewSpanRecorder()
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
@@ -261,7 +357,6 @@ func TestHandleDeliveryCreatesConsumerSpan(t *testing.T) {
 }
 
 func TestHandleDeliveryNacksWhenContextCanceled(t *testing.T) {
-	t.Parallel()
 	consumer := &Consumer{queue: "avatars", log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	acker := &fakeAcknowledger{}
 	msg := amqp.Delivery{MessageId: "m5", Acknowledger: acker, DeliveryTag: 1, Headers: amqp.Table{}}
@@ -284,5 +379,27 @@ func TestQueueDepthPropagatesProbeError(t *testing.T) {
 	defer cancel()
 	if _, err := publisher.QueueDepth(ctx); err == nil {
 		t.Fatal("expected queue probe error")
+	}
+}
+
+func TestQueueDepthDoesNotUsePublishMutex(t *testing.T) {
+	t.Parallel()
+	publisher := &Publisher{url: "://bad", queue: "avatars"}
+	publisher.mu.Lock()
+	defer publisher.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := publisher.QueueDepth(ctx)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected queue probe error")
+		}
+	case <-ctx.Done():
+		t.Fatal("QueueDepth blocked on publish mutex")
 	}
 }

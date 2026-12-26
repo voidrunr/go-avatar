@@ -76,7 +76,7 @@ func TestRunReturnsDatabaseSetupError(t *testing.T) {
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
 	t.Setenv("LOG_LEVEL", "error")
 
-	err := run()
+	err := run(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err == nil || !strings.Contains(err.Error(), "parse dsn") {
 		t.Fatalf("err=%v", err)
 	}

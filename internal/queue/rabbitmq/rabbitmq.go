@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"sync"
@@ -81,6 +82,10 @@ type Publisher struct {
 	queue string
 	conn  *amqp.Connection
 	ch    *amqp.Channel
+
+	probeMu   sync.Mutex
+	probeConn *amqp.Connection
+	probeCh   *amqp.Channel
 }
 
 func NewPublisher(url, queue string) (*Publisher, error) {
@@ -98,16 +103,20 @@ func NewPublisher(url, queue string) (*Publisher, error) {
 	return &Publisher{url: url, queue: queue, conn: conn, ch: ch}, nil
 }
 
-func (p *Publisher) Publish(ctx context.Context, event domain.OutboxEvent) error {
-	ctx, span := otel.Tracer("go-avatar/queue/rabbitmq").Start(ctx, "rabbitmq.publish",
+func startPublishSpan(ctx context.Context, queue, messageID string) (context.Context, trace.Span) {
+	return otel.Tracer("go-avatar/queue/rabbitmq").Start(ctx, "rabbitmq.publish",
 		trace.WithSpanKind(trace.SpanKindProducer),
 		trace.WithAttributes(
 			attribute.String("messaging.system", "rabbitmq"),
-			attribute.String("messaging.destination.name", p.queue),
-			attribute.String("messaging.message.id", event.EventID),
+			attribute.String("messaging.destination.name", queue),
+			attribute.String("messaging.message.id", messageID),
 			attribute.String("messaging.operation", "publish"),
 		),
 	)
+}
+
+func (p *Publisher) Publish(ctx context.Context, event domain.OutboxEvent) error {
+	ctx, span := startPublishSpan(ctx, p.queue, event.EventID)
 	defer span.End()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -168,63 +177,66 @@ func (p *Publisher) resetLocked() {
 }
 
 func (p *Publisher) Health(ctx context.Context) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	_, err := p.probeLocked(ctx)
+	_, err := p.probe(ctx)
 	return err
 }
 
 func (p *Publisher) QueueDepth(ctx context.Context) (int, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	q, err := p.probeLocked(ctx)
+	q, err := p.probe(ctx)
 	if err != nil {
 		return 0, err
 	}
 	return q.Messages, nil
 }
 
-func (p *Publisher) probeLocked(ctx context.Context) (amqp.Queue, error) {
-	if err := p.ensure(ctx); err != nil {
+func (p *Publisher) probe(ctx context.Context) (amqp.Queue, error) {
+	if err := ctx.Err(); err != nil {
 		return amqp.Queue{}, err
 	}
-	conn := p.conn
-	done := make(chan struct {
-		q   amqp.Queue
-		err error
-	}, 1)
-	go func() {
-		ch, err := conn.Channel()
-		if err != nil {
-			done <- struct {
-				q   amqp.Queue
-				err error
-			}{err: err}
-			return
-		}
-		defer func() { _ = ch.Close() }()
-		q, err := ch.QueueDeclarePassive(p.queue, true, false, false, false, nil)
-		done <- struct {
-			q   amqp.Queue
-			err error
-		}{q: q, err: err}
-	}()
-	select {
-	case res := <-done:
-		if res.err != nil {
-			p.resetLocked()
-		}
-		return res.q, res.err
-	case <-ctx.Done():
-		p.resetLocked()
-		return amqp.Queue{}, ctx.Err()
+	p.probeMu.Lock()
+	defer p.probeMu.Unlock()
+	if err := p.ensureProbeLocked(ctx); err != nil {
+		return amqp.Queue{}, err
+	}
+	q, err := p.probeCh.QueueDeclarePassive(p.queue, true, false, false, false, nil)
+	if err != nil {
+		p.resetProbeLocked()
+		return amqp.Queue{}, err
+	}
+	return q, nil
+}
+
+func (p *Publisher) ensureProbeLocked(ctx context.Context) error {
+	if p.probeCh != nil && !p.probeCh.IsClosed() && p.probeConn != nil && !p.probeConn.IsClosed() {
+		return nil
+	}
+	p.resetProbeLocked()
+	conn, ch, err := dial(ctx, p.url)
+	if err != nil {
+		return err
+	}
+	p.probeConn, p.probeCh = conn, ch
+	return nil
+}
+
+func (p *Publisher) resetProbeLocked() {
+	if p.probeCh != nil {
+		_ = p.probeCh.Close()
+		p.probeCh = nil
+	}
+	if p.probeConn != nil {
+		_ = p.probeConn.Close()
+		p.probeConn = nil
 	}
 }
 
 func (p *Publisher) Close() error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.resetLocked()
+	p.mu.Unlock()
+	p.probeMu.Lock()
+	p.resetProbeLocked()
+	p.probeMu.Unlock()
 	return nil
 }
 
@@ -318,20 +330,26 @@ func (c *Consumer) handleDelivery(ctx context.Context, ch *amqp.Channel, msg amq
 			attribute.String("messaging.operation", "process"),
 		),
 	)
+	defer span.End()
 	processCtx, cancel := context.WithTimeout(traceCtx, 30*time.Second)
 	err := handler(processCtx, msg.Body)
 	cancel()
 	telemetry.RecordSpanError(span, err)
-	span.End()
 	if err == nil {
-		return msg.Ack(false)
+		ackErr := msg.Ack(false)
+		telemetry.RecordSpanError(span, ackErr)
+		return ackErr
 	}
 	if ctx.Err() != nil {
-		return msg.Nack(false, true)
+		nackErr := msg.Nack(false, true)
+		telemetry.RecordSpanError(span, nackErr)
+		return nackErr
 	}
-	return c.handleFailure(traceCtx, msg, err, func(traceCtx context.Context, queue string, msg amqp.Delivery, retry int, reason string) error {
+	failureErr := c.handleFailure(traceCtx, msg, err, func(traceCtx context.Context, queue string, msg amqp.Delivery, retry int, reason string) error {
 		return republish(traceCtx, ch, queue, msg, retry, reason)
 	})
+	telemetry.RecordSpanError(span, failureErr)
+	return failureErr
 }
 
 type publishFunc func(context.Context, string, amqp.Delivery, int, string) error
@@ -356,23 +374,35 @@ func (c *Consumer) handleFailure(traceCtx context.Context, msg amqp.Delivery, er
 	return msg.Ack(false)
 }
 
-func republish(ctx context.Context, ch *amqp.Channel, queue string, msg amqp.Delivery, retry int, reason string) error {
-	headers := msg.Headers
-	if headers == nil {
-		headers = amqp.Table{}
+type messagePublisher interface {
+	PublishWithContext(context.Context, string, string, bool, bool, amqp.Publishing) error
+}
+
+func republishHeaders(ctx context.Context, headers amqp.Table, retry int, reason string) amqp.Table {
+	copied := make(amqp.Table, len(headers)+3)
+	maps.Copy(copied, headers)
+	copied[retryHeader] = int32(retry)
+	copied[reasonHeader] = reason
+	delete(copied, "traceparent")
+	if trace.SpanContextFromContext(ctx).IsValid() {
+		if traceParent := telemetry.InjectTraceParent(ctx); traceParent != "" {
+			copied["traceparent"] = traceParent
+		}
 	}
-	headers[retryHeader] = int32(retry)
-	headers[reasonHeader] = reason
-	if traceParent := telemetry.InjectTraceParent(ctx); traceParent != "" {
-		headers["traceparent"] = traceParent
-	}
+	return copied
+}
+
+func republish(ctx context.Context, ch messagePublisher, queue string, msg amqp.Delivery, retry int, reason string) error {
+	ctx, span := startPublishSpan(ctx, queue, msg.MessageId)
+	defer span.End()
+	headers := republishHeaders(ctx, msg.Headers, retry, reason)
 	contentType := msg.ContentType
 	if contentType == "" {
 		contentType = "application/json"
 	}
 	pubCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return ch.PublishWithContext(pubCtx, "", queue, false, false, amqp.Publishing{
+	err := ch.PublishWithContext(pubCtx, "", queue, false, false, amqp.Publishing{
 		ContentType:  contentType,
 		DeliveryMode: amqp.Persistent,
 		MessageId:    msg.MessageId,
@@ -381,6 +411,8 @@ func republish(ctx context.Context, ch *amqp.Channel, queue string, msg amqp.Del
 		Headers:      headers,
 		Body:         msg.Body,
 	})
+	telemetry.RecordSpanError(span, err)
+	return err
 }
 
 func retryCount(headers amqp.Table) int {

@@ -52,15 +52,15 @@ func (p tracedPublisher) Publish(ctx context.Context, event domain.OutboxEvent) 
 }
 
 func main() {
-	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, "api:", err)
+	baseLog := logger.New(os.Getenv("LOG_LEVEL"))
+	if err := run(baseLog); err != nil {
+		baseLog.Error("api failed", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
+func run(baseLog *slog.Logger) error {
 	cfg := config.Load(true)
-	baseLog := logger.New(os.Getenv("LOG_LEVEL"))
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -99,36 +99,30 @@ func run() error {
 
 	store, err := postgres.New(ctx, cfg.DatabaseURI)
 	if err != nil {
-		log.ErrorContext(ctx, "connect db", "err", err)
 		return fmt.Errorf("connect db: %w", err)
 	}
 	defer store.Close()
 
 	if err := migrate.Run(ctx, store.Pool); err != nil {
-		log.ErrorContext(ctx, "migrate", "err", err)
 		return fmt.Errorf("migrate: %w", err)
 	}
 
 	st, err := s3store.New(cfg.S3Endpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.S3Bucket, cfg.S3Region, cfg.S3UseSSL, cfg.S3PublicEndpoint)
 	if err != nil {
-		log.ErrorContext(ctx, "init s3", "err", err)
 		return fmt.Errorf("init s3: %w", err)
 	}
 	if err := st.EnsureBucket(ctx); err != nil {
-		log.ErrorContext(ctx, "ensure bucket", "err", err)
 		return fmt.Errorf("ensure bucket: %w", err)
 	}
 
 	cache, err := valkey.New(cfg.ValkeyAddr, cfg.ValkeyPassword, cfg.ValkeyDB)
 	if err != nil {
-		log.ErrorContext(ctx, "init valkey", "err", err)
 		return fmt.Errorf("init valkey: %w", err)
 	}
 	defer cache.Close()
 
 	pub, err := rabbitmq.NewPublisher(cfg.RabbitURL, cfg.RabbitQueue)
 	if err != nil {
-		log.ErrorContext(ctx, "init rabbit publisher", "err", err)
 		return fmt.Errorf("init rabbit publisher: %w", err)
 	}
 	defer func() { _ = pub.Close() }()
@@ -141,10 +135,9 @@ func run() error {
 	go func() {
 		defer close(metricsDone)
 		metrics.RunRuntimeMetrics(runCtx, log, telemetry.RuntimeMetricsSources{
-			DBStats:      func() telemetry.DBPoolStats { return store.Pool.Stat() },
-			StorageUsage: st.Usage,
-			Queue:        cfg.RabbitQueue,
-			QueueDepth:   pub.QueueDepth,
+			DBStats:    func() telemetry.DBPoolStats { return store.Pool.Stat() },
+			Queue:      cfg.RabbitQueue,
+			QueueDepth: pub.QueueDepth,
 		})
 	}()
 	tracer := otel.Tracer(cfg.ServiceName)
@@ -204,10 +197,7 @@ func run() error {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.ErrorContext(shutdownCtx, "shutdown http server", "err", err)
-		if runErr == nil {
-			runErr = fmt.Errorf("shutdown http server: %w", err)
-		}
+		runErr = errors.Join(runErr, fmt.Errorf("shutdown http server: %w", err))
 	}
 
 	<-outboxDone
@@ -221,7 +211,6 @@ func waitForAPI(ctx context.Context, serverErr <-chan error, log *slog.Logger) e
 		log.InfoContext(ctx, "shutting down api")
 		return nil
 	case err := <-serverErr:
-		log.ErrorContext(ctx, "http server", "err", err)
 		return err
 	}
 }

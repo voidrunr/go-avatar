@@ -40,27 +40,121 @@ func TestNewLevels(t *testing.T) {
 	}
 }
 
+type captureState struct {
+	records []slog.Record
+}
+
+type captureFrame struct {
+	name  string
+	attrs []slog.Attr
+}
+
 type captureHandler struct {
 	enabled bool
 	err     error
-	records []slog.Record
+	state   *captureState
+	frames  []captureFrame
+}
+
+func (h *captureHandler) getState() *captureState {
+	if h.state == nil {
+		h.state = &captureState{}
+	}
+	return h.state
+}
+
+func (h *captureHandler) recorded() []slog.Record {
+	return h.getState().records
+}
+
+func (h *captureHandler) reset() {
+	h.getState().records = nil
 }
 
 func (h *captureHandler) Enabled(context.Context, slog.Level) bool {
 	return h.enabled
 }
 
+func (h *captureHandler) clone() *captureHandler {
+	c := *h
+	c.state = h.getState()
+	c.frames = make([]captureFrame, len(h.frames))
+	for i, frame := range h.frames {
+		c.frames[i] = captureFrame{
+			name:  frame.name,
+			attrs: append([]slog.Attr(nil), frame.attrs...),
+		}
+	}
+	if len(c.frames) == 0 {
+		c.frames = []captureFrame{{}}
+	}
+	return &c
+}
+
 func (h *captureHandler) Handle(_ context.Context, r slog.Record) error {
-	h.records = append(h.records, r.Clone())
+	r = r.Clone()
+	if attrs := bufferedAttrs(h.frames); len(attrs) > 0 {
+		r.AddAttrs(attrs...)
+	}
+	state := h.getState()
+	state.records = append(state.records, r)
 	return h.err
 }
 
-func (h *captureHandler) WithAttrs([]slog.Attr) slog.Handler {
-	return h
+func (h *captureHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	c := h.clone()
+	last := len(c.frames) - 1
+	c.frames[last].attrs = append(c.frames[last].attrs, attrs...)
+	return c
 }
 
-func (h *captureHandler) WithGroup(string) slog.Handler {
-	return h
+func (h *captureHandler) WithGroup(name string) slog.Handler {
+	c := h.clone()
+	c.frames = append(c.frames, captureFrame{name: name})
+	return c
+}
+
+func bufferedAttrs(frames []captureFrame) []slog.Attr {
+	if len(frames) == 0 {
+		return nil
+	}
+	attrs := append([]slog.Attr(nil), frames[0].attrs...)
+	var child []slog.Attr
+	for i := len(frames) - 1; i >= 1; i-- {
+		values := make([]any, 0, len(frames[i].attrs)+len(child))
+		for _, attr := range frames[i].attrs {
+			values = append(values, attr)
+		}
+		for _, attr := range child {
+			values = append(values, attr)
+		}
+		child = []slog.Attr{slog.Group(frames[i].name, values...)}
+	}
+	return append(attrs, child...)
+}
+
+func flattenRecordAttrs(r slog.Record) map[string]string {
+	attrs := make(map[string]string)
+	var walk func(prefix string, attr slog.Attr)
+	walk = func(prefix string, attr slog.Attr) {
+		attr.Value = attr.Value.Resolve()
+		key := attr.Key
+		if prefix != "" {
+			key = prefix + "." + key
+		}
+		if attr.Value.Kind() == slog.KindGroup {
+			for _, child := range attr.Value.Group() {
+				walk(key, child)
+			}
+			return
+		}
+		attrs[key] = attr.Value.String()
+	}
+	r.Attrs(func(attr slog.Attr) bool {
+		walk("", attr)
+		return true
+	})
+	return attrs
 }
 
 func recordAttrs(r slog.Record) map[string]string {
@@ -94,10 +188,11 @@ func TestTraceHandlerAddsTraceAttributes(t *testing.T) {
 	if err := handler.Handle(ctx, record); err != nil {
 		t.Fatalf("handle: %v", err)
 	}
-	if len(inner.records) != 1 {
-		t.Fatalf("records=%d", len(inner.records))
+	records := inner.recorded()
+	if len(records) != 1 {
+		t.Fatalf("records=%d", len(records))
 	}
-	attrs := recordAttrs(inner.records[0])
+	attrs := recordAttrs(records[0])
 	if attrs["trace_id"] != traceID.String() {
 		t.Fatalf("trace_id=%q", attrs["trace_id"])
 	}
@@ -113,14 +208,15 @@ func TestTraceHandlerSkipsInvalidSpanContext(t *testing.T) {
 	invalidCtx := trace.ContextWithSpanContext(context.Background(), trace.SpanContext{})
 
 	for _, ctx := range []context.Context{context.Background(), invalidCtx} {
-		inner.records = nil
+		inner.reset()
 		if err := handler.Handle(ctx, record); err != nil {
 			t.Fatalf("handle: %v", err)
 		}
-		if len(inner.records) != 1 {
-			t.Fatalf("records=%d", len(inner.records))
+		records := inner.recorded()
+		if len(records) != 1 {
+			t.Fatalf("records=%d", len(records))
 		}
-		attrs := recordAttrs(inner.records[0])
+		attrs := recordAttrs(records[0])
 		if _, ok := attrs["trace_id"]; ok {
 			t.Fatalf("unexpected trace_id in attrs=%v", attrs)
 		}
@@ -143,11 +239,13 @@ func TestMultiHandlerCallsEnabledHandlersAndJoinsErrors(t *testing.T) {
 	if !errors.Is(err, firstErr) || !errors.Is(err, secondErr) {
 		t.Fatalf("err=%v", err)
 	}
-	if len(first.records) != 1 || len(second.records) != 1 {
-		t.Fatalf("records first=%d second=%d", len(first.records), len(second.records))
+	firstRecords := first.recorded()
+	secondRecords := second.recorded()
+	if len(firstRecords) != 1 || len(secondRecords) != 1 {
+		t.Fatalf("records first=%d second=%d", len(firstRecords), len(secondRecords))
 	}
-	if len(disabled.records) != 0 {
-		t.Fatalf("disabled handler called %d times", len(disabled.records))
+	if disabledRecords := disabled.recorded(); len(disabledRecords) != 0 {
+		t.Fatalf("disabled handler called %d times", len(disabledRecords))
 	}
 }
 
@@ -166,14 +264,29 @@ func TestTraceHandlerWithAttrsAndGroup(t *testing.T) {
 	t.Parallel()
 	inner := &captureHandler{enabled: true}
 	handler := &traceHandler{inner: inner}
+	log := slog.New(handler).With("service", "api").WithGroup("request").With("id", "r1").WithGroup("inner").With("attempt", 2)
 
-	withAttrs, ok := handler.WithAttrs([]slog.Attr{slog.String("key", "value")}).(*traceHandler)
-	if !ok || withAttrs.inner != inner {
-		t.Fatalf("unexpected WithAttrs result: %#v", withAttrs)
+	traceID, err := trace.TraceIDFromHex("4bf92f3577b34da6a3ce929d0e0e4736")
+	if err != nil {
+		t.Fatal(err)
 	}
-	withGroup, ok := handler.WithGroup("group").(*traceHandler)
-	if !ok || withGroup.inner != inner {
-		t.Fatalf("unexpected WithGroup result: %#v", withGroup)
+	spanID, err := trace.SpanIDFromHex("00f067aa0ba902b7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := trace.NewSpanContext(trace.SpanContextConfig{TraceID: traceID, SpanID: spanID, TraceFlags: trace.FlagsSampled})
+	log.InfoContext(trace.ContextWithSpanContext(context.Background(), sc), "message")
+
+	records := inner.recorded()
+	if len(records) != 1 {
+		t.Fatalf("records=%d", len(records))
+	}
+	attrs := flattenRecordAttrs(records[0])
+	if attrs["service"] != "api" || attrs["request.id"] != "r1" || attrs["request.inner.attempt"] != "2" {
+		t.Fatalf("attrs=%v", attrs)
+	}
+	if attrs["trace_id"] != traceID.String() || attrs["span_id"] != "00f067aa0ba902b7" {
+		t.Fatalf("attrs=%v", attrs)
 	}
 }
 
@@ -194,13 +307,17 @@ func TestMultiHandlerWithAttrsAndGroup(t *testing.T) {
 	first := &captureHandler{enabled: true}
 	second := &captureHandler{enabled: true}
 	handler := &multiHandler{handlers: []slog.Handler{first, second}}
+	log := slog.New(handler).With("service", "api").WithGroup("request").With("id", "r1").WithGroup("inner").With("attempt", 2)
+	log.InfoContext(context.Background(), "message")
 
-	withAttrs, ok := handler.WithAttrs([]slog.Attr{slog.String("key", "value")}).(*multiHandler)
-	if !ok || len(withAttrs.handlers) != 2 {
-		t.Fatalf("unexpected WithAttrs result: %#v", withAttrs)
-	}
-	withGroup, ok := handler.WithGroup("group").(*multiHandler)
-	if !ok || len(withGroup.handlers) != 2 {
-		t.Fatalf("unexpected WithGroup result: %#v", withGroup)
+	for name, inner := range map[string]*captureHandler{"first": first, "second": second} {
+		records := inner.recorded()
+		if len(records) != 1 {
+			t.Fatalf("%s records=%d", name, len(records))
+		}
+		attrs := flattenRecordAttrs(records[0])
+		if attrs["service"] != "api" || attrs["request.id"] != "r1" || attrs["request.inner.attempt"] != "2" {
+			t.Fatalf("%s attrs=%v", name, attrs)
+		}
 	}
 }

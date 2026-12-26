@@ -23,15 +23,15 @@ import (
 )
 
 func main() {
-	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, "worker:", err)
+	baseLog := logger.New(os.Getenv("LOG_LEVEL"))
+	if err := run(baseLog); err != nil {
+		baseLog.Error("worker failed", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
+func run(baseLog *slog.Logger) error {
 	cfg := config.Load(true)
-	baseLog := logger.New(os.Getenv("LOG_LEVEL"))
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -70,23 +70,19 @@ func run() error {
 
 	store, err := postgres.New(ctx, cfg.DatabaseURI)
 	if err != nil {
-		log.ErrorContext(ctx, "connect db", "err", err)
 		return fmt.Errorf("connect db: %w", err)
 	}
 	defer store.Close()
 
 	if err := migrate.Run(ctx, store.Pool); err != nil {
-		log.ErrorContext(ctx, "migrate", "err", err)
 		return fmt.Errorf("migrate: %w", err)
 	}
 
 	st, err := s3store.New(cfg.S3Endpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.S3Bucket, cfg.S3Region, cfg.S3UseSSL, cfg.S3PublicEndpoint)
 	if err != nil {
-		log.ErrorContext(ctx, "init s3", "err", err)
 		return fmt.Errorf("init s3: %w", err)
 	}
 	if err := st.EnsureBucket(ctx); err != nil {
-		log.ErrorContext(ctx, "ensure bucket", "err", err)
 		return fmt.Errorf("ensure bucket: %w", err)
 	}
 
@@ -147,7 +143,9 @@ func run() error {
 	cancel()
 
 	if !consumeReturned {
-		runErr = awaitWorkerConsumer(runCtx, consumeErr, runErr, log)
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		runErr = awaitWorkerConsumer(waitCtx, consumeErr, runErr)
+		waitCancel()
 	}
 	<-metricsDone
 	if runErr == nil {
@@ -172,25 +170,23 @@ func waitForWorker(ctx context.Context, metricsErr, consumeErr <-chan error, log
 		log.InfoContext(ctx, "shutting down worker")
 	case err := <-metricsErr:
 		runErr = err
-		log.ErrorContext(ctx, "worker metrics server", "err", err)
 	case err := <-consumeErr:
 		consumeReturned = true
 		if err != nil {
 			runErr = fmt.Errorf("consume: %w", err)
-		} else if ctx.Err() == nil {
-			runErr = errors.New("consume stopped unexpectedly")
-		}
-		if runErr != nil {
-			log.ErrorContext(ctx, "consume", "err", runErr)
 		}
 	}
 	return runErr, consumeReturned
 }
 
-func awaitWorkerConsumer(ctx context.Context, consumeErr <-chan error, runErr error, log *slog.Logger) error {
-	if err := <-consumeErr; err != nil && runErr == nil {
-		runErr = fmt.Errorf("consume: %w", err)
-		log.ErrorContext(ctx, "consume", "err", err)
+func awaitWorkerConsumer(ctx context.Context, consumeErr <-chan error, runErr error) error {
+	select {
+	case err := <-consumeErr:
+		if err != nil && runErr == nil {
+			return fmt.Errorf("consume: %w", err)
+		}
+		return runErr
+	case <-ctx.Done():
+		return errors.Join(runErr, fmt.Errorf("wait for consumer shutdown: %w", ctx.Err()))
 	}
-	return runErr
 }

@@ -82,8 +82,56 @@ func TestWriteErrorLogsServerErrorWithRequestContext(t *testing.T) {
 		t.Fatalf("context span=%v want=%v", got, spanContext)
 	}
 	attrs := logAttrs(capture.records[0])
-	if attrs["status"] != "500" || attrs["method"] != http.MethodGet || attrs["path"] != "/api/avatars/avatar-1" {
+	if attrs["status"] != "500" || attrs["method"] != http.MethodGet || attrs["route"] != "/api/avatars/{id}" {
 		t.Fatalf("attrs=%v", attrs)
+	}
+	if _, ok := attrs["path"]; ok {
+		t.Fatalf("raw path leaked in attrs=%v", attrs)
+	}
+}
+
+func TestWriteErrorRedactsShareTokenInLogs(t *testing.T) {
+	t.Parallel()
+	capture := &captureLogHandler{}
+	handler := &Handler{log: slog.New(capture)}
+	req := httptest.NewRequest(http.MethodGet, "/api/share/avatars/secret-token", nil)
+	handler.writeError(httptest.NewRecorder(), req, errors.New("storage failed"))
+
+	if len(capture.records) != 1 {
+		t.Fatalf("records=%d", len(capture.records))
+	}
+	attrs := logAttrs(capture.records[0])
+	if attrs["route"] != "/api/share/avatars/{token}" {
+		t.Fatalf("attrs=%v", attrs)
+	}
+	for key, value := range attrs {
+		if strings.Contains(value, "secret-token") {
+			t.Fatalf("token leaked in %s=%q", key, value)
+		}
+	}
+}
+
+func TestLoggingRedactsShareToken(t *testing.T) {
+	t.Parallel()
+	capture := &captureLogHandler{}
+	handler := &Handler{log: slog.New(capture)}
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	req := httptest.NewRequest(http.MethodGet, "/api/share/avatars/secret-token", nil)
+	handler.logging(next).ServeHTTP(httptest.NewRecorder(), req)
+
+	if len(capture.records) != 1 {
+		t.Fatalf("records=%d", len(capture.records))
+	}
+	attrs := logAttrs(capture.records[0])
+	if attrs["route"] != "/api/share/avatars/{token}" || attrs["status"] != "204" {
+		t.Fatalf("attrs=%v", attrs)
+	}
+	for key, value := range attrs {
+		if strings.Contains(value, "secret-token") {
+			t.Fatalf("token leaked in %s=%q", key, value)
+		}
 	}
 }
 

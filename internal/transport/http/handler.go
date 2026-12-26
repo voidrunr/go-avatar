@@ -12,6 +12,7 @@ import (
 
 	"github.com/voidrunr/go-avatar/internal/domain"
 	"github.com/voidrunr/go-avatar/internal/service"
+	"github.com/voidrunr/go-avatar/internal/telemetry"
 )
 
 const (
@@ -295,7 +296,7 @@ func (h *Handler) logging(next http.Handler) http.Handler {
 		start := time.Now()
 		sw := &statusWriter{ResponseWriter: w, status: 200}
 		next.ServeHTTP(sw, r)
-		h.log.InfoContext(r.Context(), "http request", "method", r.Method, "path", r.URL.Path, "status", sw.status, "duration_ms", time.Since(start).Milliseconds())
+		h.log.InfoContext(r.Context(), "http request", "method", r.Method, "route", telemetry.RouteLabel(r), "status", sw.status, "duration_ms", time.Since(start).Milliseconds())
 	})
 }
 
@@ -338,12 +339,11 @@ func (h *Handler) writeError(w http.ResponseWriter, r *http.Request, err error) 
 		status = http.StatusTooManyRequests
 		msg = "rate limited"
 	default:
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			status = http.StatusRequestEntityTooLarge
 			msg = "file too large"
 		} else {
-			h.log.ErrorContext(r.Context(), "request error", "status", status, "method", r.Method, "path", r.URL.Path, "err", err)
+			h.log.ErrorContext(r.Context(), "request error", "status", status, "method", r.Method, "route", telemetry.RouteLabel(r), "err", err)
 		}
 	}
 	writeJSON(w, status, map[string]string{"error": msg})

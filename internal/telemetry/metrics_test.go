@@ -29,9 +29,16 @@ func TestRouteLabel(t *testing.T) {
 		{name: "metrics", path: "/metrics", want: "/metrics"},
 		{name: "register", path: "/api/user/register", want: "/api/user/register"},
 		{name: "login", path: "/api/user/login", want: "/api/user/login"},
+		{name: "me", path: "/api/user/me", want: "/api/user/me"},
+		{name: "logout", path: "/api/user/logout", want: "/api/user/logout"},
 		{name: "avatars", path: "/api/avatars", want: "/api/avatars"},
 		{name: "avatar id", path: "/api/avatars/abc", want: "/api/avatars/{id}"},
 		{name: "avatar content", path: "/api/avatars/abc/content", want: "/api/avatars/{id}/content"},
+		{name: "avatar original", path: "/api/avatars/abc/original", want: "/api/avatars/{id}/original"},
+		{name: "avatar share", path: "/api/avatars/abc/share", want: "/api/avatars/{id}/share"},
+		{name: "shared avatar", path: "/api/share/avatars/secret-token", want: "/api/share/avatars/{token}"},
+		{name: "shared avatar nested", path: "/api/share/avatars/secret-token/extra", want: "unmatched"},
+		{name: "unknown avatar action", path: "/api/avatars/abc/unknown", want: "unmatched"},
 		{name: "unmatched", path: "/api/unknown", want: "unmatched"},
 	}
 
@@ -210,7 +217,7 @@ func TestRefreshRuntimeMetricsHandlesErrors(t *testing.T) {
 			return 0, errors.New("broker down")
 		},
 	}
-	metrics.RefreshRuntimeMetrics(context.Background(), nil, sources)
+	metrics.RefreshRuntimeMetrics(context.Background(), slog.New(slog.NewTextHandler(io.Discard, nil)), sources)
 	metrics.UpdateDBPoolStats(nil)
 
 	if got := testutil.ToFloat64(metrics.StorageUsedBytes); got != 0 {
@@ -237,6 +244,37 @@ func TestRefreshRuntimeMetricsSkipsCanceledLogs(t *testing.T) {
 	})
 }
 
+func TestRuntimeMetricsRequireLogger(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		call func()
+	}{
+		{
+			name: "refresh",
+			call: func() {
+				NewMetrics().RefreshRuntimeMetrics(context.Background(), nil, RuntimeMetricsSources{})
+			},
+		},
+		{
+			name: "run",
+			call: func() {
+				NewMetrics().RunRuntimeMetrics(context.Background(), nil, RuntimeMetricsSources{})
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("expected panic for nil logger")
+				}
+			}()
+			tt.call()
+		})
+	}
+}
+
 func TestRunRuntimeMetricsStopsOnCancel(t *testing.T) {
 	t.Parallel()
 	metrics := NewMetrics()
@@ -245,7 +283,7 @@ func TestRunRuntimeMetricsStopsOnCancel(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		metrics.RunRuntimeMetrics(ctx, nil, RuntimeMetricsSources{
+		metrics.RunRuntimeMetrics(ctx, slog.New(slog.NewTextHandler(io.Discard, nil)), RuntimeMetricsSources{
 			StorageUsage: func(context.Context) (int64, error) {
 				select {
 				case called <- struct{}{}:
@@ -259,6 +297,63 @@ func TestRunRuntimeMetricsStopsOnCancel(t *testing.T) {
 	case <-called:
 	case <-time.After(time.Second):
 		t.Fatal("initial refresh did not run")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("runtime metrics loop did not stop")
+	}
+}
+
+func TestRunRuntimeMetricsRefreshesStorageOnSeparateTicker(t *testing.T) {
+	t.Parallel()
+	metrics := NewMetrics()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	storageCalls := make(chan time.Duration, 4)
+	queueCalls := make(chan struct{}, 64)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		metrics.RunRuntimeMetrics(ctx, slog.New(slog.NewTextHandler(io.Discard, nil)), RuntimeMetricsSources{
+			RefreshPeriod:        5 * time.Millisecond,
+			StorageRefreshPeriod: 100 * time.Millisecond,
+			Queue:                "avatars",
+			QueueDepth: func(context.Context) (int, error) {
+				queueCalls <- struct{}{}
+				return 1, nil
+			},
+			StorageUsage: func(ctx context.Context) (int64, error) {
+				remaining := time.Duration(0)
+				if deadline, ok := ctx.Deadline(); ok {
+					remaining = time.Until(deadline)
+				}
+				storageCalls <- remaining
+				return 1, nil
+			},
+		})
+	}()
+
+	select {
+	case remaining := <-storageCalls:
+		if remaining <= 0 || remaining > storageRefreshTimeout+time.Second || remaining < 20*time.Second {
+			t.Fatalf("storage timeout remaining=%v", remaining)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("initial storage refresh did not run")
+	}
+	select {
+	case <-queueCalls:
+	case <-time.After(time.Second):
+		t.Fatal("initial queue refresh did not run")
+	}
+	select {
+	case <-queueCalls:
+	case <-storageCalls:
+		t.Fatal("storage refreshed on the runtime ticker")
+	case <-time.After(time.Second):
+		t.Fatal("runtime refresh did not run")
 	}
 	cancel()
 	select {

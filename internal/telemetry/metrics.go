@@ -25,12 +25,20 @@ type DBPoolStats interface {
 }
 
 type RuntimeMetricsSources struct {
-	DBStats       func() DBPoolStats
-	StorageUsage  func(context.Context) (int64, error)
-	Queue         string
-	QueueDepth    func(context.Context) (int, error)
-	RefreshPeriod time.Duration
+	DBStats              func() DBPoolStats
+	StorageUsage         func(context.Context) (int64, error)
+	Queue                string
+	QueueDepth           func(context.Context) (int, error)
+	RefreshPeriod        time.Duration
+	StorageRefreshPeriod time.Duration
 }
+
+const (
+	defaultRefreshPeriod        = 10 * time.Second
+	defaultStorageRefreshPeriod = 5 * time.Minute
+	storageRefreshTimeout       = 30 * time.Second
+	queueProbeTimeout           = 5 * time.Second
+)
 
 type Metrics struct {
 	Registry                 *prometheus.Registry
@@ -126,44 +134,53 @@ func (m *Metrics) UpdateDBPoolStats(stats DBPoolStats) {
 }
 
 func (m *Metrics) RunRuntimeMetrics(ctx context.Context, log *slog.Logger, sources RuntimeMetricsSources) {
+	if log == nil {
+		panic("telemetry: nil logger")
+	}
 	period := sources.RefreshPeriod
 	if period <= 0 {
-		period = 10 * time.Second
+		period = defaultRefreshPeriod
+	}
+	storagePeriod := sources.StorageRefreshPeriod
+	if storagePeriod <= 0 {
+		storagePeriod = defaultStorageRefreshPeriod
 	}
 	m.RefreshRuntimeMetrics(ctx, log, sources)
 	ticker := time.NewTicker(period)
 	defer ticker.Stop()
+	var storageTicker *time.Ticker
+	var storageTick <-chan time.Time
+	if sources.StorageUsage != nil {
+		storageTicker = time.NewTicker(storagePeriod)
+		defer storageTicker.Stop()
+		storageTick = storageTicker.C
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			m.RefreshRuntimeMetrics(ctx, log, sources)
+			m.refreshRuntime(ctx, log, sources)
+		case <-storageTick:
+			m.refreshStorage(ctx, log, sources)
 		}
 	}
 }
 
 func (m *Metrics) RefreshRuntimeMetrics(ctx context.Context, log *slog.Logger, sources RuntimeMetricsSources) {
 	if log == nil {
-		log = slog.Default()
+		panic("telemetry: nil logger")
 	}
+	m.refreshRuntime(ctx, log, sources)
+	m.refreshStorage(ctx, log, sources)
+}
+
+func (m *Metrics) refreshRuntime(ctx context.Context, log *slog.Logger, sources RuntimeMetricsSources) {
 	if sources.DBStats != nil {
 		m.UpdateDBPoolStats(sources.DBStats())
 	}
-	if sources.StorageUsage != nil {
-		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		used, err := sources.StorageUsage(probeCtx)
-		cancel()
-		if err != nil {
-			if ctx.Err() == nil {
-				log.WarnContext(ctx, "collect storage usage", "err", err)
-			}
-		} else {
-			m.StorageUsedBytes.Set(float64(used))
-		}
-	}
 	if sources.Queue != "" && sources.QueueDepth != nil {
-		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		probeCtx, cancel := context.WithTimeout(ctx, queueProbeTimeout)
 		depth, err := sources.QueueDepth(probeCtx)
 		cancel()
 		if err != nil {
@@ -174,6 +191,22 @@ func (m *Metrics) RefreshRuntimeMetrics(ctx context.Context, log *slog.Logger, s
 			m.RabbitMQQueueMessages.WithLabelValues(sources.Queue).Set(float64(depth))
 		}
 	}
+}
+
+func (m *Metrics) refreshStorage(ctx context.Context, log *slog.Logger, sources RuntimeMetricsSources) {
+	if sources.StorageUsage == nil {
+		return
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, storageRefreshTimeout)
+	used, err := sources.StorageUsage(probeCtx)
+	cancel()
+	if err != nil {
+		if ctx.Err() == nil {
+			log.WarnContext(ctx, "collect storage usage", "err", err)
+		}
+		return
+	}
+	m.StorageUsedBytes.Set(float64(used))
 }
 
 func (m *Metrics) RecordAvatarProcessing(started time.Time, err error) {
@@ -196,18 +229,34 @@ func RecordSpanError(span trace.Span, err error) {
 func RouteLabel(r *http.Request) string {
 	path := r.URL.Path
 	switch path {
-	case "/healthz", "/readyz", "/metrics":
-		return path
-	case "/api/user/register", "/api/user/login", "/api/avatars":
+	case "/healthz", "/readyz", "/metrics",
+		"/api/user/register", "/api/user/login", "/api/user/me", "/api/user/logout",
+		"/api/avatars":
 		return path
 	}
-	if strings.HasPrefix(path, "/api/avatars/") {
-		if strings.HasSuffix(path, "/content") {
-			return "/api/avatars/{id}/content"
+	if token, ok := cutPathPrefix(path, "/api/share/avatars/"); ok && token != "" && !strings.Contains(token, "/") {
+		return "/api/share/avatars/{token}"
+	}
+	if suffix, ok := cutPathPrefix(path, "/api/avatars/"); ok {
+		id, rest, _ := strings.Cut(suffix, "/")
+		if id == "" {
+			return "unmatched"
 		}
-		return "/api/avatars/{id}"
+		if rest == "" {
+			return "/api/avatars/{id}"
+		}
+		if _, nested, _ := strings.Cut(rest, "/"); nested == "" && (rest == "content" || rest == "original" || rest == "share") {
+			return "/api/avatars/{id}/" + rest
+		}
 	}
 	return "unmatched"
+}
+
+func cutPathPrefix(path, prefix string) (string, bool) {
+	if !strings.HasPrefix(path, prefix) {
+		return "", false
+	}
+	return strings.TrimPrefix(path, prefix), true
 }
 
 type statusRecorder struct {

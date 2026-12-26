@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/voidrunr/go-avatar/internal/telemetry"
 )
@@ -51,14 +52,6 @@ func TestWaitForWorker(t *testing.T) {
 		}
 	})
 
-	t.Run("consume stopped unexpectedly", func(t *testing.T) {
-		consume := make(chan error, 1)
-		consume <- nil
-		err, returned := waitForWorker(context.Background(), metricsErr, consume, workerTestLogger())
-		if err == nil || !strings.Contains(err.Error(), "consume stopped unexpectedly") || !returned {
-			t.Fatalf("err=%v returned=%v", err, returned)
-		}
-	})
 }
 
 func TestAwaitWorkerConsumer(t *testing.T) {
@@ -66,19 +59,29 @@ func TestAwaitWorkerConsumer(t *testing.T) {
 	existing := errors.New("metrics failed")
 	consumeErr := make(chan error, 1)
 	consumeErr <- errors.New("consume failed")
-	if err := awaitWorkerConsumer(context.Background(), consumeErr, existing, workerTestLogger()); !errors.Is(err, existing) {
+	if err := awaitWorkerConsumer(context.Background(), consumeErr, existing); !errors.Is(err, existing) {
 		t.Fatalf("err=%v", err)
 	}
 
 	consumeErr = make(chan error, 1)
 	consumeErr <- errors.New("consume failed")
-	if err := awaitWorkerConsumer(context.Background(), consumeErr, nil, workerTestLogger()); err == nil || !strings.Contains(err.Error(), "consume failed") {
+	if err := awaitWorkerConsumer(context.Background(), consumeErr, nil); err == nil || !strings.Contains(err.Error(), "consume failed") {
 		t.Fatalf("err=%v", err)
 	}
 
 	consumeErr = make(chan error, 1)
 	consumeErr <- nil
-	if err := awaitWorkerConsumer(context.Background(), consumeErr, existing, workerTestLogger()); !errors.Is(err, existing) {
+	if err := awaitWorkerConsumer(context.Background(), consumeErr, existing); !errors.Is(err, existing) {
+		t.Fatalf("err=%v", err)
+	}
+
+	timeoutCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	consumeErr = make(chan error, 1)
+	if err := awaitWorkerConsumer(timeoutCtx, consumeErr, nil); !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "wait for consumer shutdown") {
+		t.Fatalf("err=%v", err)
+	}
+	if err := awaitWorkerConsumer(timeoutCtx, consumeErr, existing); !errors.Is(err, existing) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err=%v", err)
 	}
 }
@@ -105,7 +108,7 @@ func TestRunReturnsDatabaseSetupError(t *testing.T) {
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
 	t.Setenv("LOG_LEVEL", "error")
 
-	err := run()
+	err := run(workerTestLogger())
 	if err == nil || !strings.Contains(err.Error(), "parse dsn") {
 		t.Fatalf("err=%v", err)
 	}
