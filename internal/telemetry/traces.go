@@ -8,21 +8,10 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/propagation"
-	sdkresource "go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
-
-type TraceConfig struct {
-	Endpoint    string
-	Insecure    bool
-	ServiceName string
-	Environment string
-}
-
-type Shutdown func(context.Context) error
 
 func signalEndpoint(endpoint, path string) string {
 	u, err := url.Parse(endpoint)
@@ -32,7 +21,7 @@ func signalEndpoint(endpoint, path string) string {
 	return strings.TrimRight(endpoint, "/") + path
 }
 
-func SetupTraces(ctx context.Context, cfg TraceConfig) (Shutdown, error) {
+func SetupTraces(ctx context.Context, cfg Config) (Shutdown, error) {
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
 		propagation.TraceContext{},
 		propagation.Baggage{},
@@ -53,19 +42,9 @@ func SetupTraces(ctx context.Context, cfg TraceConfig) (Shutdown, error) {
 		return nil, fmt.Errorf("otlp trace exporter: %w", err)
 	}
 
-	serviceName := cfg.ServiceName
-	if serviceName == "" {
-		serviceName = "go-avatar"
-	}
-	resource := sdkresource.NewWithAttributes(
-		"",
-		attribute.String("service.name", serviceName),
-		attribute.String("service.version", "dev"),
-		attribute.String("deployment.environment", cfg.Environment),
-	)
 	provider := sdktrace.NewTracerProvider(
 		sdktrace.WithBatcher(exporter),
-		sdktrace.WithResource(resource),
+		sdktrace.WithResource(newResource(cfg)),
 		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(1))),
 	)
 	otel.SetTracerProvider(provider)
