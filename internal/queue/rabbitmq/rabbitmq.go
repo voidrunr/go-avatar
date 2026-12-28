@@ -57,23 +57,36 @@ func declareTopology(ch *amqp.Channel, queue string) error {
 }
 
 func dial(ctx context.Context, url string) (*amqp.Connection, *amqp.Channel, error) {
+	conn, ch, _, err := dialTracked(ctx, url)
+	return conn, ch, err
+}
+
+func dialTracked(ctx context.Context, url string) (*amqp.Connection, *amqp.Channel, net.Conn, error) {
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	var raw net.Conn
 	conn, err := amqp.DialConfig(url, amqp.Config{
 		Heartbeat: 10 * time.Second,
 		Locale:    "en_US",
 		Dial: func(network, addr string) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, addr)
+			c, err := dialer.DialContext(ctx, network, addr)
+			if err == nil {
+				raw = c
+			}
+			return c, err
 		},
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("rabbit dial: %w", err)
+		return nil, nil, nil, fmt.Errorf("rabbit dial: %w", err)
 	}
 	ch, err := conn.Channel()
 	if err != nil {
 		_ = conn.Close()
-		return nil, nil, fmt.Errorf("rabbit channel: %w", err)
+		if raw != nil {
+			_ = raw.Close()
+		}
+		return nil, nil, nil, fmt.Errorf("rabbit channel: %w", err)
 	}
-	return conn, ch, nil
+	return conn, ch, raw, nil
 }
 
 type Publisher struct {
@@ -86,6 +99,7 @@ type Publisher struct {
 	probeMu   sync.Mutex
 	probeConn *amqp.Connection
 	probeCh   *amqp.Channel
+	probeRaw  net.Conn
 }
 
 func NewPublisher(url, queue string) (*Publisher, error) {
@@ -198,7 +212,10 @@ func (p *Publisher) probe(ctx context.Context) (amqp.Queue, error) {
 	if err := p.ensureProbeLocked(ctx); err != nil {
 		return amqp.Queue{}, err
 	}
-	q, err := p.probeCh.QueueDeclarePassive(p.queue, true, false, false, false, nil)
+	ch := p.probeCh
+	q, err := runProbeRPC(ctx, p.abortProbeLocked, func() (amqp.Queue, error) {
+		return ch.QueueDeclarePassive(p.queue, true, false, false, false, nil)
+	})
 	if err != nil {
 		p.resetProbeLocked()
 		return amqp.Queue{}, err
@@ -206,20 +223,53 @@ func (p *Publisher) probe(ctx context.Context) (amqp.Queue, error) {
 	return q, nil
 }
 
+type probeResult struct {
+	q   amqp.Queue
+	err error
+}
+
+func runProbeRPC(ctx context.Context, onCancel func(), rpc func() (amqp.Queue, error)) (amqp.Queue, error) {
+	resultCh := make(chan probeResult, 1)
+	go func() {
+		q, err := rpc()
+		resultCh <- probeResult{q: q, err: err}
+	}()
+	select {
+	case res := <-resultCh:
+		return res.q, res.err
+	case <-ctx.Done():
+		onCancel()
+		return amqp.Queue{}, ctx.Err()
+	}
+}
+
 func (p *Publisher) ensureProbeLocked(ctx context.Context) error {
 	if p.probeCh != nil && !p.probeCh.IsClosed() && p.probeConn != nil && !p.probeConn.IsClosed() {
 		return nil
 	}
 	p.resetProbeLocked()
-	conn, ch, err := dial(ctx, p.url)
+	conn, ch, raw, err := dialTracked(ctx, p.url)
 	if err != nil {
 		return err
 	}
-	p.probeConn, p.probeCh = conn, ch
+	p.probeConn, p.probeCh, p.probeRaw = conn, ch, raw
 	return nil
 }
 
+func (p *Publisher) abortProbeLocked() {
+	if p.probeRaw != nil {
+		_ = p.probeRaw.Close()
+		p.probeRaw = nil
+	}
+	p.probeCh = nil
+	p.probeConn = nil
+}
+
 func (p *Publisher) resetProbeLocked() {
+	if p.probeRaw != nil {
+		_ = p.probeRaw.Close()
+		p.probeRaw = nil
+	}
 	if p.probeCh != nil {
 		_ = p.probeCh.Close()
 		p.probeCh = nil

@@ -382,6 +382,59 @@ func TestQueueDepthPropagatesProbeError(t *testing.T) {
 	}
 }
 
+func TestRunProbeRPCUnblocksOnCancel(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	canceled := false
+	done := make(chan error, 1)
+	go func() {
+		_, err := runProbeRPC(ctx, func() {
+			canceled = true
+			close(release)
+		}, func() (amqp.Queue, error) {
+			close(started)
+			<-release
+			return amqp.Queue{}, errors.New("connection closed")
+		})
+		done <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("probe RPC did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err=%v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("probe RPC did not return after context cancellation")
+	}
+	if !canceled {
+		t.Fatal("probe connection was not aborted on cancellation")
+	}
+}
+
+func TestRunProbeRPCReturnsResult(t *testing.T) {
+	t.Parallel()
+	want := amqp.Queue{Name: "avatars", Messages: 7}
+	got, err := runProbeRPC(context.Background(), func() { t.Fatal("unexpected abort") }, func() (amqp.Queue, error) {
+		return want, nil
+	})
+	if err != nil {
+		t.Fatalf("err=%v", err)
+	}
+	if got != want {
+		t.Fatalf("got=%+v want=%+v", got, want)
+	}
+}
+
 func TestQueueDepthDoesNotUsePublishMutex(t *testing.T) {
 	t.Parallel()
 	publisher := &Publisher{url: "://bad", queue: "avatars"}

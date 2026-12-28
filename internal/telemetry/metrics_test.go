@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -103,6 +104,24 @@ func TestMetricsHandlerExposesGoMetrics(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "go_goroutines") {
 		t.Fatal("go collector metrics missing")
 	}
+	if strings.Contains(rec.Body.String(), "storage_used_bytes") {
+		t.Fatal("storage metric exposed without storage source")
+	}
+}
+
+func TestMetricsHandlerExposesStorageWhenEnabled(t *testing.T) {
+	t.Parallel()
+	metrics := NewMetrics(WithStorageUsage())
+	metrics.StorageUsedBytes.Set(4096)
+	rec := httptest.NewRecorder()
+	metrics.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "storage_used_bytes 4096") {
+		t.Fatal("storage metric missing")
+	}
 }
 
 func TestRecordSpanError(t *testing.T) {
@@ -174,7 +193,7 @@ func (s fakeDBPoolStats) MaxConns() int32          { return s.max }
 
 func TestRefreshRuntimeMetrics(t *testing.T) {
 	t.Parallel()
-	metrics := NewMetrics()
+	metrics := NewMetrics(WithStorageUsage())
 	sources := RuntimeMetricsSources{
 		DBStats: func() DBPoolStats {
 			return fakeDBPoolStats{idle: 2, acquired: 3, constructing: 1, total: 6, max: 10}
@@ -207,7 +226,7 @@ func TestRefreshRuntimeMetrics(t *testing.T) {
 
 func TestRefreshRuntimeMetricsHandlesErrors(t *testing.T) {
 	t.Parallel()
-	metrics := NewMetrics()
+	metrics := NewMetrics(WithStorageUsage())
 	sources := RuntimeMetricsSources{
 		StorageUsage: func(context.Context) (int64, error) {
 			return 0, errors.New("s3 down")
@@ -230,7 +249,7 @@ func TestRefreshRuntimeMetricsHandlesErrors(t *testing.T) {
 
 func TestRefreshRuntimeMetricsSkipsCanceledLogs(t *testing.T) {
 	t.Parallel()
-	metrics := NewMetrics()
+	metrics := NewMetrics(WithStorageUsage())
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	metrics.RefreshRuntimeMetrics(ctx, slog.New(slog.NewTextHandler(io.Discard, nil)), RuntimeMetricsSources{
@@ -277,7 +296,7 @@ func TestRuntimeMetricsRequireLogger(t *testing.T) {
 
 func TestRunRuntimeMetricsStopsOnCancel(t *testing.T) {
 	t.Parallel()
-	metrics := NewMetrics()
+	metrics := NewMetrics(WithStorageUsage())
 	ctx, cancel := context.WithCancel(context.Background())
 	called := make(chan struct{}, 1)
 	done := make(chan struct{})
@@ -306,59 +325,103 @@ func TestRunRuntimeMetricsStopsOnCancel(t *testing.T) {
 	}
 }
 
-func TestRunRuntimeMetricsRefreshesStorageOnSeparateTicker(t *testing.T) {
+func TestRunRuntimeMetricsDoesNotRefreshStorageOnRuntimeTicker(t *testing.T) {
 	t.Parallel()
-	metrics := NewMetrics()
+	metrics := NewMetrics(WithStorageUsage())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	storageCalls := make(chan time.Duration, 4)
-	queueCalls := make(chan struct{}, 64)
+	var storageCalls atomic.Int32
+	var queueCalls atomic.Int32
+	firstStorageTimeout := make(chan time.Duration, 1)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		metrics.RunRuntimeMetrics(ctx, slog.New(slog.NewTextHandler(io.Discard, nil)), RuntimeMetricsSources{
 			RefreshPeriod:        5 * time.Millisecond,
-			StorageRefreshPeriod: 100 * time.Millisecond,
+			StorageRefreshPeriod: time.Hour,
 			Queue:                "avatars",
 			QueueDepth: func(context.Context) (int, error) {
-				queueCalls <- struct{}{}
+				queueCalls.Add(1)
 				return 1, nil
 			},
 			StorageUsage: func(ctx context.Context) (int64, error) {
+				call := storageCalls.Add(1)
 				remaining := time.Duration(0)
 				if deadline, ok := ctx.Deadline(); ok {
 					remaining = time.Until(deadline)
 				}
-				storageCalls <- remaining
+				if call == 1 {
+					firstStorageTimeout <- remaining
+				}
 				return 1, nil
 			},
 		})
 	}()
 
 	select {
-	case remaining := <-storageCalls:
+	case remaining := <-firstStorageTimeout:
 		if remaining <= 0 || remaining > storageRefreshTimeout+time.Second || remaining < 20*time.Second {
 			t.Fatalf("storage timeout remaining=%v", remaining)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("initial storage refresh did not run")
 	}
-	select {
-	case <-queueCalls:
-	case <-time.After(time.Second):
-		t.Fatal("initial queue refresh did not run")
-	}
-	select {
-	case <-queueCalls:
-	case <-storageCalls:
-		t.Fatal("storage refreshed on the runtime ticker")
-	case <-time.After(time.Second):
-		t.Fatal("runtime refresh did not run")
+	waitForCounter(t, &queueCalls, 10, 2*time.Second)
+	if got := storageCalls.Load(); got != 1 {
+		t.Fatalf("storage calls=%d, want 1 after runtime refreshes", got)
 	}
 	cancel()
 	select {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("runtime metrics loop did not stop")
+	}
+}
+
+func TestRunRuntimeMetricsRefreshesStorageOnStorageTicker(t *testing.T) {
+	t.Parallel()
+	metrics := NewMetrics(WithStorageUsage())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var storageCalls atomic.Int32
+	var queueCalls atomic.Int32
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		metrics.RunRuntimeMetrics(ctx, slog.New(slog.NewTextHandler(io.Discard, nil)), RuntimeMetricsSources{
+			RefreshPeriod:        time.Hour,
+			StorageRefreshPeriod: 10 * time.Millisecond,
+			Queue:                "avatars",
+			QueueDepth: func(context.Context) (int, error) {
+				queueCalls.Add(1)
+				return 1, nil
+			},
+			StorageUsage: func(context.Context) (int64, error) {
+				storageCalls.Add(1)
+				return 1, nil
+			},
+		})
+	}()
+
+	waitForCounter(t, &storageCalls, 2, 2*time.Second)
+	if got := queueCalls.Load(); got != 1 {
+		t.Fatalf("queue calls=%d, want 1 after storage refreshes", got)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("runtime metrics loop did not stop")
+	}
+}
+
+func waitForCounter(t *testing.T, counter *atomic.Int32, want int32, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for counter.Load() < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("counter=%d, want at least %d", counter.Load(), want)
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
 }

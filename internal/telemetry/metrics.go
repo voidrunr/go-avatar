@@ -53,11 +53,34 @@ type Metrics struct {
 	RabbitMQQueueMessages    *prometheus.GaugeVec
 }
 
-func NewMetrics() *Metrics {
+type MetricsOption func(*metricsOptions)
+
+type metricsOptions struct {
+	storageUsage bool
+}
+
+func WithStorageUsage() MetricsOption {
+	return func(opts *metricsOptions) {
+		opts.storageUsage = true
+	}
+}
+
+func NewMetrics(opts ...MetricsOption) *Metrics {
+	var options metricsOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(collectors.NewGoCollector())
 	registry.MustRegister(collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	factory := promauto.With(registry)
+	storageUsedBytes := prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "storage_used_bytes",
+		Help: "Total number of bytes currently stored in object storage.",
+	})
+	if options.storageUsage {
+		registry.MustRegister(storageUsedBytes)
+	}
 	return &Metrics{
 		Registry: registry,
 		HTTPRequests: factory.NewCounterVec(prometheus.CounterOpts{
@@ -86,10 +109,7 @@ func NewMetrics() *Metrics {
 			Name: "outbox_events_failed_total",
 			Help: "Total number of outbox publish failures.",
 		}),
-		StorageUsedBytes: factory.NewGauge(prometheus.GaugeOpts{
-			Name: "storage_used_bytes",
-			Help: "Total number of bytes currently stored in object storage.",
-		}),
+		StorageUsedBytes: storageUsedBytes,
 		DBPoolConnections: factory.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "db_pool_connections",
 			Help: "Current number of database pool connections by state.",

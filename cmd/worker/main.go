@@ -25,12 +25,25 @@ import (
 func main() {
 	baseLog := logger.New(os.Getenv("LOG_LEVEL"))
 	if err := run(baseLog); err != nil {
-		baseLog.Error("worker failed", "err", err)
 		os.Exit(1)
 	}
 }
 
+type telemetryHooks struct {
+	setupTraces func(context.Context, telemetry.Config) (telemetry.Shutdown, error)
+	setupLogs   func(context.Context, telemetry.Config) (slog.Handler, telemetry.Shutdown, error)
+	newLog      func(string, slog.Handler, string, string) *slog.Logger
+}
+
 func run(baseLog *slog.Logger) error {
+	return runWithTelemetry(baseLog, telemetryHooks{
+		setupTraces: telemetry.SetupTraces,
+		setupLogs:   telemetry.SetupLogs,
+		newLog:      logger.NewWithOTLP,
+	})
+}
+
+func runWithTelemetry(baseLog *slog.Logger, hooks telemetryHooks) (retErr error) {
 	cfg := config.Load(true)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -43,8 +56,9 @@ func run(baseLog *slog.Logger) error {
 		ServiceVersion: cfg.ServiceVersion,
 		Environment:    cfg.Environment,
 	}
-	shutdownTraces, err := telemetry.SetupTraces(ctx, telemetryCfg)
+	shutdownTraces, err := hooks.setupTraces(ctx, telemetryCfg)
 	if err != nil {
+		baseLog.Error("worker telemetry setup failed", "stage", "setup traces", "err", err)
 		return fmt.Errorf("setup traces: %w", err)
 	}
 	defer func() {
@@ -55,16 +69,22 @@ func run(baseLog *slog.Logger) error {
 		}
 	}()
 
-	otlpLogHandler, shutdownLogs, err := telemetry.SetupLogs(ctx, telemetryCfg)
+	otlpLogHandler, shutdownLogs, err := hooks.setupLogs(ctx, telemetryCfg)
 	if err != nil {
+		baseLog.Error("worker telemetry setup failed", "stage", "setup logs", "err", err)
 		return fmt.Errorf("setup logs: %w", err)
 	}
-	log := logger.NewWithOTLP(os.Getenv("LOG_LEVEL"), otlpLogHandler, cfg.ServiceName, cfg.Environment)
+	log := hooks.newLog(os.Getenv("LOG_LEVEL"), otlpLogHandler, cfg.ServiceName, cfg.Environment)
 	defer func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := shutdownLogs(shutdownCtx); err != nil {
 			baseLog.Error("shutdown logs", "err", err)
+		}
+	}()
+	defer func() {
+		if retErr != nil {
+			log.Error("worker failed", "err", retErr)
 		}
 	}()
 
@@ -87,7 +107,7 @@ func run(baseLog *slog.Logger) error {
 	}
 
 	consumer := rabbitmq.NewConsumer(cfg.RabbitURL, cfg.RabbitQueue, log)
-	metrics := telemetry.NewMetrics()
+	metrics := telemetry.NewMetrics(telemetry.WithStorageUsage())
 	worker := service.NewWorker(store, store, st, log, metrics)
 	tracer := otel.Tracer(cfg.ServiceName)
 	handle := func(ctx context.Context, body []byte) error {
@@ -108,7 +128,7 @@ func run(baseLog *slog.Logger) error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := metricsSrv.Shutdown(shutdownCtx); err != nil {
-			baseLog.Error("shutdown metrics server", "err", err)
+			log.Error("shutdown metrics server", "err", err)
 		}
 	}()
 
