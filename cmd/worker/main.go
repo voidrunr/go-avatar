@@ -118,7 +118,12 @@ func runWithTelemetry(baseLog *slog.Logger, hooks telemetryHooks) (retErr error)
 		return err
 	}
 
-	metricsMux := newWorkerMux(metrics)
+	metricsMux := newWorkerMux(metrics, func(ctx context.Context) error {
+		if !consumer.Ready() {
+			return errors.New("consumer not connected")
+		}
+		return store.Ping(ctx)
+	})
 	metricsSrv := &http.Server{
 		Addr:              cfg.MetricsAddress,
 		Handler:           metricsMux,
@@ -174,10 +179,22 @@ func runWithTelemetry(baseLog *slog.Logger, hooks telemetryHooks) (retErr error)
 	return runErr
 }
 
-func newWorkerMux(metrics *telemetry.Metrics) *http.ServeMux {
+func newWorkerMux(metrics *telemetry.Metrics, ready func(context.Context) error) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", metrics.Handler())
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if ready != nil {
+			if err := ready(ctx); err != nil {
+				http.Error(w, "not ready", http.StatusServiceUnavailable)
+				return
+			}
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})

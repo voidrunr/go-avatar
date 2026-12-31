@@ -166,7 +166,7 @@ func runWithTelemetry(baseLog *slog.Logger, hooks telemetryHooks) (retErr error)
 	avatarSvc := service.NewAvatarService(store, store, st, cache, store)
 	limiter := valkey.NewLimiter(cache, cfg.RateLimitRPS, cfg.RateLimitBurst)
 	ready := func(ctx context.Context) error {
-		if err := store.Pool.Ping(ctx); err != nil {
+		if err := store.Ping(ctx); err != nil {
 			return err
 		}
 		if err := st.Health(ctx); err != nil {

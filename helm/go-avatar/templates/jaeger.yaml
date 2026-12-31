@@ -1,0 +1,90 @@
+{{- if .Values.observability.enabled -}}
+{{- $fullname := include "go-avatar.fullname" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-jaeger
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "go-avatar.componentLabels" (dict "root" . "component" "jaeger") | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "go-avatar.selectorLabels" (dict "root" . "component" "jaeger") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "go-avatar.componentLabels" (dict "root" . "component" "jaeger") | nindent 8 }}
+    spec:
+      {{- include "go-avatar.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        {{- include "go-avatar.podSecurityContext" . | nindent 8 }}
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: jaeger
+          image: "{{ .Values.observability.jaeger.image.repository }}:{{ .Values.observability.jaeger.image.tag }}"
+          imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+          securityContext:
+            {{- include "go-avatar.containerSecurityContext" . | nindent 12 }}
+          env:
+            - name: COLLECTOR_OTLP_ENABLED
+              value: "true"
+          ports:
+            - name: ui
+              containerPort: 16686
+              protocol: TCP
+            - name: otlp-grpc
+              containerPort: 4317
+              protocol: TCP
+          startupProbe:
+            tcpSocket:
+              port: ui
+            periodSeconds: 5
+            failureThreshold: 30
+          livenessProbe:
+            tcpSocket:
+              port: ui
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            tcpSocket:
+              port: ui
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.observability.jaeger.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-jaeger
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "go-avatar.componentLabels" (dict "root" . "component" "jaeger") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "go-avatar.selectorLabels" (dict "root" . "component" "jaeger") | nindent 4 }}
+  ports:
+    - name: ui
+      port: 16686
+      targetPort: ui
+      protocol: TCP
+    - name: otlp-grpc
+      port: 4317
+      targetPort: otlp-grpc
+      protocol: TCP
+{{- end }}

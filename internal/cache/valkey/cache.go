@@ -6,13 +6,15 @@ import (
 	"time"
 
 	"github.com/valkey-io/valkey-go"
+	"github.com/voidrunr/go-avatar/internal/resilience"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 )
 
 type Cache struct {
-	client valkey.Client
+	client  valkey.Client
+	breaker *resilience.Breaker
 }
 
 func New(addr, password string, db int) (*Cache, error) {
@@ -24,12 +26,31 @@ func New(addr, password string, db int) (*Cache, error) {
 	if err != nil {
 		return nil, fmt.Errorf("valkey client: %w", err)
 	}
-	return &Cache{client: client}, nil
+	return &Cache{client: client, breaker: resilience.New(resilience.Config{Name: "valkey"})}, nil
+}
+
+func (c *Cache) record(ctx context.Context, permit *resilience.Permit, err error) {
+	if permit == nil {
+		return
+	}
+	switch {
+	case resilience.IsCanceled(ctx, err):
+		permit.Cancel()
+	case err == nil:
+		permit.Success()
+	default:
+		permit.Failure()
+	}
 }
 
 func (c *Cache) Close() { c.client.Close() }
 
-func (c *Cache) Get(ctx context.Context, key string) ([]byte, bool, error) {
+func (c *Cache) Get(ctx context.Context, key string) (_ []byte, _ bool, retErr error) {
+	permit, err := c.breaker.Allow()
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { c.record(ctx, permit, retErr) }()
 	ctx, span := otel.Tracer("go-avatar/cache/valkey").Start(ctx, "valkey.get")
 	defer span.End()
 	span.SetAttributes(attribute.String("db.system", "valkey"), attribute.String("db.operation", "GET"))
@@ -52,12 +73,17 @@ func (c *Cache) Get(ctx context.Context, key string) ([]byte, bool, error) {
 	return b, true, nil
 }
 
-func (c *Cache) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {
+func (c *Cache) Set(ctx context.Context, key string, value []byte, ttl time.Duration) (retErr error) {
+	permit, err := c.breaker.Allow()
+	if err != nil {
+		return err
+	}
+	defer func() { c.record(ctx, permit, retErr) }()
 	ctx, span := otel.Tracer("go-avatar/cache/valkey").Start(ctx, "valkey.set")
 	defer span.End()
 	span.SetAttributes(attribute.String("db.system", "valkey"), attribute.String("db.operation", "SET"))
 	cmd := c.client.B().Set().Key(key).Value(valkey.BinaryString(value)).Ex(ttl).Build()
-	err := c.client.Do(ctx, cmd).Error()
+	err = c.client.Do(ctx, cmd).Error()
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
@@ -65,12 +91,17 @@ func (c *Cache) Set(ctx context.Context, key string, value []byte, ttl time.Dura
 	return err
 }
 
-func (c *Cache) Delete(ctx context.Context, key string) error {
+func (c *Cache) Delete(ctx context.Context, key string) (retErr error) {
+	permit, err := c.breaker.Allow()
+	if err != nil {
+		return err
+	}
+	defer func() { c.record(ctx, permit, retErr) }()
 	ctx, span := otel.Tracer("go-avatar/cache/valkey").Start(ctx, "valkey.del")
 	defer span.End()
 	span.SetAttributes(attribute.String("db.system", "valkey"), attribute.String("db.operation", "DEL"))
 	cmd := c.client.B().Del().Key(key).Build()
-	err := c.client.Do(ctx, cmd).Error()
+	err = c.client.Do(ctx, cmd).Error()
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
@@ -101,7 +132,12 @@ redis.call('HMSET', key, 'tokens', tokens, 'ts', now)
 redis.call('PEXPIRE', key, ttl_ms)
 return {allowed, retry_ms}`)
 
-func (c *Cache) Allow(ctx context.Context, key string, rps int, burst int, now time.Time) (bool, time.Duration, error) {
+func (c *Cache) Allow(ctx context.Context, key string, rps int, burst int, now time.Time) (_ bool, _ time.Duration, retErr error) {
+	permit, err := c.breaker.Allow()
+	if err != nil {
+		return false, 0, err
+	}
+	defer func() { c.record(ctx, permit, retErr) }()
 	ctx, span := otel.Tracer("go-avatar/cache/valkey").Start(ctx, "valkey.rate_limit")
 	defer span.End()
 	span.SetAttributes(attribute.String("db.system", "valkey"), attribute.String("db.operation", "EVAL"))
@@ -136,10 +172,15 @@ func (c *Cache) Allow(ctx context.Context, key string, rps int, burst int, now t
 	return allowed == 1, time.Duration(retryMS) * time.Millisecond, nil
 }
 
-func (c *Cache) Ping(ctx context.Context) error {
+func (c *Cache) Ping(ctx context.Context) (retErr error) {
+	permit, err := c.breaker.Allow()
+	if err != nil {
+		return err
+	}
+	defer func() { c.record(ctx, permit, retErr) }()
 	ctx, span := otel.Tracer("go-avatar/cache/valkey").Start(ctx, "valkey.ping")
 	defer span.End()
-	err := c.client.Do(ctx, c.client.B().Ping().Build()).Error()
+	err = c.client.Do(ctx, c.client.B().Ping().Build()).Error()
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())

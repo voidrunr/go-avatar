@@ -1,0 +1,131 @@
+{{- if .Values.rustfs.enabled -}}
+{{- $fullname := include "go-avatar.fullname" . -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-rustfs
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "go-avatar.componentLabels" (dict "root" . "component" "rustfs") | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "go-avatar.selectorLabels" (dict "root" . "component" "rustfs") | nindent 4 }}
+  ports:
+    - name: s3
+      port: {{ .Values.rustfs.port }}
+      targetPort: s3
+      protocol: TCP
+    - name: console
+      port: {{ .Values.rustfs.consolePort }}
+      targetPort: console
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullname }}-rustfs
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "go-avatar.componentLabels" (dict "root" . "component" "rustfs") | nindent 4 }}
+spec:
+  serviceName: {{ $fullname }}-rustfs
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "go-avatar.selectorLabels" (dict "root" . "component" "rustfs") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "go-avatar.componentLabels" (dict "root" . "component" "rustfs") | nindent 8 }}
+      annotations:
+        checksum/secret: {{ include "go-avatar.secretChecksum" . }}
+    spec:
+      {{- include "go-avatar.imagePullSecrets" . | nindent 6 }}
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        {{- include "go-avatar.podSecurityContext" . | nindent 8 }}
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: rustfs
+          image: "{{ .Values.rustfs.image.repository }}:{{ .Values.rustfs.image.tag }}"
+          imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: s3
+              containerPort: {{ .Values.rustfs.port }}
+              protocol: TCP
+            - name: console
+              containerPort: {{ .Values.rustfs.consolePort }}
+              protocol: TCP
+          env:
+            - name: RUSTFS_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "go-avatar.secretName" . }}
+                  key: S3_ACCESS_KEY
+            - name: RUSTFS_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "go-avatar.secretName" . }}
+                  key: S3_SECRET_KEY
+            - name: RUSTFS_ADDRESS
+              value: ":{{ .Values.rustfs.port }}"
+            - name: RUSTFS_CONSOLE_ADDRESS
+              value: ":{{ .Values.rustfs.consolePort }}"
+            - name: RUSTFS_OBS_LOG_DIRECTORY
+              value: /tmp/rustfs-logs
+            - name: RUSTFS_VOLUMES
+              value: /data
+          startupProbe:
+            httpGet:
+              path: /health
+              port: s3
+            periodSeconds: 5
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: s3
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 5
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: s3
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 5
+          resources:
+            {{- toYaml .Values.rustfs.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        {{- with .Values.rustfs.storage.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.rustfs.storage.size }}
+{{- end }}

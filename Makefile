@@ -75,4 +75,10 @@ web-build: ## build web frontend
 web-test: ## run web tests
 	npm --prefix web test
 
-.PHONY: help build run-api run-worker test cover lint vet fmt up down logs ps restart up-obs rebuild-obs down-obs clean web-install web-build web-test
+helm-lint: ## lint Helm chart
+	helm lint helm/go-avatar
+
+helm-template: ## render Helm chart to stdout
+	helm template go-avatar helm/go-avatar
+
+.PHONY: help build run-api run-worker test cover lint vet fmt up down logs ps restart up-obs rebuild-obs down-obs clean web-install web-build web-test helm-lint helm-template

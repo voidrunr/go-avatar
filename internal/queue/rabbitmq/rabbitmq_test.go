@@ -12,6 +12,7 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/voidrunr/go-avatar/internal/domain"
+	"github.com/voidrunr/go-avatar/internal/resilience"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -432,6 +433,43 @@ func TestRunProbeRPCReturnsResult(t *testing.T) {
 	}
 	if got != want {
 		t.Fatalf("got=%+v want=%+v", got, want)
+	}
+}
+
+func TestCompleteCancellationReleasesHalfOpenSlot(t *testing.T) {
+	now := time.Unix(1000, 0)
+	breaker := resilience.New(resilience.Config{
+		MaxFailures: 1,
+		OpenTimeout: time.Second,
+		Now:         func() time.Time { return now },
+	})
+	publisher := &Publisher{breaker: breaker}
+	permit, err := breaker.Allow()
+	if err != nil {
+		t.Fatalf("allow: %v", err)
+	}
+	publisher.complete(context.Background(), permit, errors.New("rabbit down"))
+	if breaker.State() != resilience.StateOpen {
+		t.Fatalf("state=%v", breaker.State())
+	}
+	now = now.Add(2 * time.Second)
+	permit, err = breaker.Allow()
+	if err != nil {
+		t.Fatalf("probe allow: %v", err)
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	publisher.complete(canceled, permit, context.Canceled)
+	if breaker.State() != resilience.StateHalfOpen {
+		t.Fatalf("state=%v", breaker.State())
+	}
+	permit, err = breaker.Allow()
+	if err != nil {
+		t.Fatalf("allow after cancel: %v", err)
+	}
+	publisher.complete(context.Background(), permit, nil)
+	if breaker.State() != resilience.StateClosed {
+		t.Fatalf("state=%v", breaker.State())
 	}
 }
 

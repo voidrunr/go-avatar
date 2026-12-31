@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/voidrunr/go-avatar/internal/domain"
+	"github.com/voidrunr/go-avatar/internal/resilience"
 )
 
 type fakeRunner struct {
@@ -246,5 +247,86 @@ func TestNewRejectsInvalidDSN(t *testing.T) {
 	t.Parallel()
 	if _, err := New(context.Background(), "://bad"); err == nil {
 		t.Fatal("expected DSN error")
+	}
+}
+
+func TestIsDependencyError(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "no rows", err: pgx.ErrNoRows, want: false},
+		{name: "domain not found", err: domain.ErrNotFound, want: false},
+		{name: "unique violation", err: &pgconn.PgError{Code: "23505"}, want: false},
+		{name: "syntax error", err: &pgconn.PgError{Code: "42601"}, want: false},
+		{name: "query canceled", err: &pgconn.PgError{Code: "57014"}, want: false},
+		{name: "connection error", err: &pgconn.PgError{Code: "08006"}, want: true},
+		{name: "insufficient resources", err: &pgconn.PgError{Code: "53300"}, want: true},
+		{name: "admin shutdown", err: &pgconn.PgError{Code: "57P01"}, want: true},
+		{name: "system error", err: &pgconn.PgError{Code: "58000"}, want: true},
+		{name: "unknown error", err: errors.New("dial failed"), want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := isDependencyError(tt.err); got != tt.want {
+				t.Fatalf("isDependencyError(%v)=%v want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestStoreCompleteClassification(t *testing.T) {
+	t.Parallel()
+	store := &Store{breaker: resilience.New(resilience.Config{MaxFailures: 1, OpenTimeout: time.Hour})}
+	permit, err := store.breaker.Allow()
+	if err != nil {
+		t.Fatalf("allow: %v", err)
+	}
+	store.complete(context.Background(), permit, &pgconn.PgError{Code: "23505"})
+	if store.breaker.State() != resilience.StateClosed {
+		t.Fatalf("constraint error opened breaker: %v", store.breaker.State())
+	}
+
+	permit, err = store.breaker.Allow()
+	if err != nil {
+		t.Fatalf("allow: %v", err)
+	}
+	store.complete(context.Background(), permit, &pgconn.PgError{Code: "08006"})
+	if store.breaker.State() != resilience.StateOpen {
+		t.Fatalf("connection error did not open breaker: %v", store.breaker.State())
+	}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	store = &Store{breaker: resilience.New(resilience.Config{MaxFailures: 1, OpenTimeout: time.Hour})}
+	permit, err = store.breaker.Allow()
+	if err != nil {
+		t.Fatalf("allow: %v", err)
+	}
+	store.complete(canceled, permit, context.Canceled)
+	if store.breaker.State() != resilience.StateClosed {
+		t.Fatalf("canceled call opened breaker: %v", store.breaker.State())
+	}
+}
+
+type fakeTx struct {
+	pgx.Tx
+}
+
+func TestRunnerInsideTransactionBypassesBreaker(t *testing.T) {
+	t.Parallel()
+	store := &Store{breaker: resilience.New(resilience.Config{MaxFailures: 1, OpenTimeout: time.Hour})}
+	tx := &fakeTx{}
+	ctx := context.WithValue(context.Background(), ctxKey{}, pgx.Tx(tx))
+	got := store.runner(ctx)
+	if got != tx {
+		t.Fatalf("runner inside tx = %T, want raw tx", got)
+	}
+	if _, ok := store.runner(context.Background()).(breakerRunner); !ok {
+		t.Fatalf("runner outside tx = %T, want breakerRunner", store.runner(context.Background()))
 	}
 }

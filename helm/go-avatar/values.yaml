@@ -1,0 +1,345 @@
+nameOverride: ""
+fullnameOverride: ""
+
+global:
+  imagePullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Name of an existing Secret that holds all credential keys rendered by the
+# chart's own Secret (DATABASE_URI, JWT_SECRET, S3_ACCESS_KEY, ...). When set,
+# the chart does not create a Secret and reads credentials from this name.
+existingSecret: ""
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+app:
+  environment: production
+  serviceVersion: "1.0.0"
+  logLevel: info
+  jwtSecret: "change-me-in-production"
+  jwtTTL: 24h
+  cookieSecure: true
+  uploadMaxBytes: 5242880
+  rateLimitRPS: 10
+  rateLimitBurst: 20
+  rabbitQueue: avatar.uploaded
+  s3Bucket: avatars
+  s3Region: us-east-1
+  s3UseSSL: false
+  s3PublicEndpoint: ""
+  s3AccessKey: rustfsadmin
+  s3SecretKey: rustfsadmin
+  valkeyPassword: ""
+  otlpEndpoint: ""
+  otlpInsecure: true
+  terminationGracePeriodSeconds: 30
+  preStopSleepSeconds: 5
+
+api:
+  replicas: 2
+  image:
+    repository: go-avatar-api
+    tag: latest
+  port: 8080
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+worker:
+  replicas: 2
+  image:
+    repository: go-avatar-worker
+    tag: latest
+  metricsPort: 9091
+  terminationGracePeriodSeconds: 60
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+web:
+  replicas: 2
+  image:
+    repository: go-avatar-web
+    tag: latest
+  port: 8080
+  servicePort: 80
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 128Mi
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "8m"
+  hosts:
+    - host: avatar.local
+      paths:
+        - path: /api
+          pathType: Prefix
+          service: api
+          port: 8080
+        - path: /
+          pathType: Prefix
+          service: web
+          port: 80
+  tls: []
+
+autoscaling:
+  api:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+  worker:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: 80
+  web:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+serviceMonitor:
+  # Requires the Prometheus Operator ServiceMonitor CRD.
+  enabled: false
+  interval: 15s
+  scrapeTimeout: 10s
+  # Extra labels required by your Prometheus Operator instance (for example
+  # `release: kube-prometheus-stack`).
+  labels: {}
+
+networkPolicy:
+  enabled: true
+  ingressControllerNamespace: ingress-nginx
+  dnsNamespace: kube-system
+  # Allow metrics scraping from outside the release (for example an external
+  # Prometheus Operator). Required for scrapes when serviceMonitor.enabled is
+  # used with a Prometheus outside this release.
+  allowExternalMetricsScrape: false
+  # Additional raw NetworkPolicy ingress/egress rules appended to the api,
+  # worker, and web policies (for example for a custom OTLP endpoint or a
+  # metrics scraper in another namespace).
+  extraIngress: []
+  extraEgress: []
+
+postgres:
+  enabled: true
+  host: ""
+  image:
+    repository: docker.io/library/postgres
+    tag: "16-alpine"
+  port: 5432
+  sslMode: disable
+  auth:
+    username: avatar
+    password: avatar
+    database: avatar
+  storage:
+    size: 10Gi
+    storageClassName: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+valkey:
+  enabled: true
+  host: ""
+  image:
+    repository: docker.io/valkey/valkey
+    tag: "9-alpine"
+  port: 6379
+  password: ""
+  storage:
+    size: 2Gi
+    storageClassName: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+rustfs:
+  enabled: true
+  host: ""
+  image:
+    repository: docker.io/rustfs/rustfs
+    tag: 1.1.0
+  port: 9000
+  consolePort: 9001
+  storage:
+    size: 10Gi
+    storageClassName: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+rabbitmq:
+  enabled: true
+  host: ""
+  image:
+    repository: docker.io/library/rabbitmq
+    tag: "4-management-alpine"
+  port: 5672
+  managementPort: 15672
+  auth:
+    username: avatar
+    password: avatar
+  storage:
+    size: 5Gi
+    storageClassName: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+observability:
+  enabled: true
+  prometheus:
+    image:
+      repository: docker.io/prom/prometheus
+      tag: v3.6.0
+    port: 9090
+    retention: 15d
+    scrapeInterval: 15s
+    evaluationInterval: 15s
+    storage:
+      size: 10Gi
+      storageClassName: ""
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 1000m
+        memory: 1Gi
+  alertmanager:
+    image:
+      repository: docker.io/prom/alertmanager
+      tag: v0.27.0
+    port: 9093
+    webhookURL: ""
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 250m
+        memory: 128Mi
+  grafana:
+    image:
+      repository: docker.io/grafana/grafana
+      tag: 12.1.0
+    port: 3000
+    adminUser: admin
+    adminPassword: admin
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+  otelCollector:
+    image:
+      repository: docker.io/otel/opentelemetry-collector-contrib
+      tag: 0.120.0
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+  jaeger:
+    image:
+      repository: docker.io/jaegertracing/all-in-one
+      tag: 1.67.0
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+  opensearch:
+    image:
+      repository: docker.io/opensearchproject/opensearch
+      tag: 2.19.1
+    port: 9200
+    storage:
+      size: 10Gi
+      storageClassName: ""
+    resources:
+      requests:
+        cpu: 250m
+        memory: 1Gi
+      limits:
+        cpu: 2000m
+        memory: 2Gi
+  opensearchDashboards:
+    image:
+      repository: docker.io/opensearchproject/opensearch-dashboards
+      tag: 2.19.1
+    port: 5601
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+  init:
+    image:
+      repository: docker.io/curlimages/curl
+      tag: 8.12.1
