@@ -10,21 +10,32 @@ import (
 	"image/png"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/voidrunr/go-avatar/internal/domain"
+	"github.com/voidrunr/go-avatar/internal/telemetry"
 )
 
 type fakeProcessedEvents struct {
-	seen map[string]bool
+	seen    map[string]bool
+	isErr   error
+	markErr error
 }
 
 func (f *fakeProcessedEvents) IsProcessedEvent(_ context.Context, eventID string) (bool, error) {
+	if f.isErr != nil {
+		return false, f.isErr
+	}
 	return f.seen[eventID], nil
 }
 
 func (f *fakeProcessedEvents) MarkProcessedEvent(_ context.Context, eventID string) (bool, error) {
+	if f.markErr != nil {
+		return false, f.markErr
+	}
 	if f.seen[eventID] {
 		return false, nil
 	}
@@ -36,9 +47,16 @@ type fakeWorkerAvatarRepo struct {
 	statuses     []domain.AvatarStatus
 	processedKey string
 	errMsg       string
+	calls        int
+	err          error
+	failOnCall   int
 }
 
 func (f *fakeWorkerAvatarRepo) UpdateAvatarStatus(_ context.Context, _ string, status domain.AvatarStatus, processedKey, errMsg string) error {
+	f.calls++
+	if f.err != nil && (f.failOnCall == 0 || f.calls == f.failOnCall) {
+		return f.err
+	}
 	f.statuses = append(f.statuses, status)
 	f.processedKey = processedKey
 	f.errMsg = errMsg
@@ -46,12 +64,18 @@ func (f *fakeWorkerAvatarRepo) UpdateAvatarStatus(_ context.Context, _ string, s
 }
 
 type fakeWorkerStore struct {
-	objects map[string][]byte
-	getErr  error
-	putErr  error
+	objects    map[string][]byte
+	getErr     error
+	getErrOnce error
+	getCalls   int
+	putErr     error
 }
 
 func (f *fakeWorkerStore) Get(_ context.Context, key string) ([]byte, string, error) {
+	f.getCalls++
+	if f.getCalls == 1 && f.getErrOnce != nil {
+		return nil, "", f.getErrOnce
+	}
 	if f.getErr != nil {
 		return nil, "", f.getErr
 	}
@@ -94,7 +118,7 @@ func TestWorkerHandleProcessesAvatar(t *testing.T) {
 	repo := &fakeWorkerAvatarRepo{}
 	processed := &fakeProcessedEvents{seen: map[string]bool{}}
 	store := &fakeWorkerStore{objects: map[string][]byte{"avatars/u1/a1/original.png": makePNG(t)}}
-	worker := NewWorker(repo, processed, store, workerLogger())
+	worker := NewWorker(repo, processed, store, workerLogger(), telemetry.NewMetrics())
 
 	if err := worker.Handle(context.Background(), uploadPayload(t, "e1", "a1", "u1", "avatars/u1/a1/original.png")); err != nil {
 		t.Fatalf("handle: %v", err)
@@ -118,7 +142,7 @@ func TestWorkerHandleSkipsDuplicate(t *testing.T) {
 	repo := &fakeWorkerAvatarRepo{}
 	processed := &fakeProcessedEvents{seen: map[string]bool{"e1": true}}
 	store := &fakeWorkerStore{objects: map[string][]byte{"avatars/u1/a1/original.png": makePNG(t)}}
-	worker := NewWorker(repo, processed, store, workerLogger())
+	worker := NewWorker(repo, processed, store, workerLogger(), telemetry.NewMetrics())
 
 	if err := worker.Handle(context.Background(), uploadPayload(t, "e1", "a1", "u1", "avatars/u1/a1/original.png")); err != nil {
 		t.Fatalf("handle: %v", err)
@@ -130,7 +154,7 @@ func TestWorkerHandleSkipsDuplicate(t *testing.T) {
 
 func TestWorkerHandleInvalidPayload(t *testing.T) {
 	t.Parallel()
-	worker := NewWorker(&fakeWorkerAvatarRepo{}, &fakeProcessedEvents{seen: map[string]bool{}}, &fakeWorkerStore{}, workerLogger())
+	worker := NewWorker(&fakeWorkerAvatarRepo{}, &fakeProcessedEvents{seen: map[string]bool{}}, &fakeWorkerStore{}, workerLogger(), telemetry.NewMetrics())
 
 	if err := worker.Handle(context.Background(), []byte("{")); err == nil {
 		t.Fatal("expected decode error")
@@ -145,7 +169,7 @@ func TestWorkerHandleDoesNotMarkTransientFailure(t *testing.T) {
 	repo := &fakeWorkerAvatarRepo{}
 	processed := &fakeProcessedEvents{seen: map[string]bool{}}
 	store := &fakeWorkerStore{objects: map[string][]byte{}, getErr: errors.New("storage down")}
-	worker := NewWorker(repo, processed, store, workerLogger())
+	worker := NewWorker(repo, processed, store, workerLogger(), telemetry.NewMetrics())
 
 	err := worker.Handle(context.Background(), uploadPayload(t, "e1", "a1", "u1", "avatars/u1/a1/original.png"))
 	if err == nil {
@@ -167,7 +191,7 @@ func TestWorkerHandleMarksPermanentFailure(t *testing.T) {
 	repo := &fakeWorkerAvatarRepo{}
 	processed := &fakeProcessedEvents{seen: map[string]bool{}}
 	store := &fakeWorkerStore{objects: map[string][]byte{}, getErr: domain.ErrNotFound}
-	worker := NewWorker(repo, processed, store, workerLogger())
+	worker := NewWorker(repo, processed, store, workerLogger(), telemetry.NewMetrics())
 
 	err := worker.Handle(context.Background(), uploadPayload(t, "e1", "a1", "u1", "avatars/u1/a1/original.png"))
 	if !errors.Is(err, domain.ErrPermanent) {
@@ -208,7 +232,7 @@ func TestProcessAvatarResizesLargeImage(t *testing.T) {
 
 func TestHandleWithRetryStopsOnContextCancel(t *testing.T) {
 	t.Parallel()
-	worker := NewWorker(&fakeWorkerAvatarRepo{}, &fakeProcessedEvents{seen: map[string]bool{}}, &fakeWorkerStore{}, workerLogger())
+	worker := NewWorker(&fakeWorkerAvatarRepo{}, &fakeProcessedEvents{seen: map[string]bool{}}, &fakeWorkerStore{}, workerLogger(), telemetry.NewMetrics())
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
 
@@ -223,7 +247,7 @@ func TestHandleWithRetryDoesNotRetryPermanent(t *testing.T) {
 	repo := &fakeWorkerAvatarRepo{}
 	processed := &fakeProcessedEvents{seen: map[string]bool{}}
 	store := &fakeWorkerStore{objects: map[string][]byte{}}
-	worker := NewWorker(repo, processed, store, workerLogger())
+	worker := NewWorker(repo, processed, store, workerLogger(), telemetry.NewMetrics())
 
 	err := worker.HandleWithRetry(context.Background(), []byte("{"), 3)
 	if !errors.Is(err, domain.ErrPermanent) {
@@ -231,5 +255,139 @@ func TestHandleWithRetryDoesNotRetryPermanent(t *testing.T) {
 	}
 	if len(repo.statuses) != 0 {
 		t.Fatalf("unexpected status updates: %v", repo.statuses)
+	}
+}
+
+func TestHandleWithRetryRecordsFinalOutcomeOnce(t *testing.T) {
+	t.Parallel()
+	repo := &fakeWorkerAvatarRepo{}
+	processed := &fakeProcessedEvents{seen: map[string]bool{}}
+	store := &fakeWorkerStore{
+		objects:    map[string][]byte{"avatars/u1/a1/original.png": makePNG(t)},
+		getErrOnce: errors.New("transient storage error"),
+	}
+	metrics := telemetry.NewMetrics()
+	worker := NewWorker(repo, processed, store, workerLogger(), metrics)
+
+	if err := worker.HandleWithRetry(context.Background(), uploadPayload(t, "e1", "a1", "u1", "avatars/u1/a1/original.png"), 3); err != nil {
+		t.Fatalf("handle with retry: %v", err)
+	}
+	if store.getCalls != 2 {
+		t.Fatalf("get calls=%d", store.getCalls)
+	}
+	if got := testutil.ToFloat64(metrics.AvatarProcessing.WithLabelValues("success")); got != 1 {
+		t.Fatalf("success count=%v", got)
+	}
+	if got := testutil.ToFloat64(metrics.AvatarProcessing.WithLabelValues("error")); got != 0 {
+		t.Fatalf("error count=%v", got)
+	}
+}
+
+func TestWorkerHandleErrorPaths(t *testing.T) {
+	t.Parallel()
+	validKey := "avatars/u1/a1/original.png"
+	tests := []struct {
+		name      string
+		setup     func(*fakeWorkerAvatarRepo, *fakeProcessedEvents, *fakeWorkerStore)
+		wantErr   string
+		permanent bool
+	}{
+		{
+			name: "check processed",
+			setup: func(_ *fakeWorkerAvatarRepo, processed *fakeProcessedEvents, _ *fakeWorkerStore) {
+				processed.isErr = errors.New("database down")
+			},
+			wantErr: "check processed",
+		},
+		{
+			name: "set processing",
+			setup: func(repo *fakeWorkerAvatarRepo, _ *fakeProcessedEvents, _ *fakeWorkerStore) {
+				repo.err = errors.New("database down")
+			},
+			wantErr: "set processing",
+		},
+		{
+			name: "process image",
+			setup: func(_ *fakeWorkerAvatarRepo, _ *fakeProcessedEvents, store *fakeWorkerStore) {
+				store.objects[validKey] = []byte("not an image")
+			},
+			wantErr:   "process avatar",
+			permanent: true,
+		},
+		{
+			name: "put processed",
+			setup: func(_ *fakeWorkerAvatarRepo, _ *fakeProcessedEvents, store *fakeWorkerStore) {
+				store.objects[validKey] = makePNG(t)
+				store.putErr = errors.New("storage down")
+			},
+			wantErr: "put processed",
+		},
+		{
+			name: "set ready",
+			setup: func(repo *fakeWorkerAvatarRepo, _ *fakeProcessedEvents, store *fakeWorkerStore) {
+				store.objects[validKey] = makePNG(t)
+				repo.err = errors.New("database down")
+				repo.failOnCall = 2
+			},
+			wantErr: "set ready",
+		},
+		{
+			name: "mark processed",
+			setup: func(_ *fakeWorkerAvatarRepo, processed *fakeProcessedEvents, store *fakeWorkerStore) {
+				store.objects[validKey] = makePNG(t)
+				processed.markErr = errors.New("database down")
+			},
+			wantErr: "mark processed",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			repo := &fakeWorkerAvatarRepo{}
+			processed := &fakeProcessedEvents{seen: map[string]bool{}}
+			store := &fakeWorkerStore{objects: map[string][]byte{}}
+			tt.setup(repo, processed, store)
+			worker := NewWorker(repo, processed, store, workerLogger(), telemetry.NewMetrics())
+
+			err := worker.Handle(context.Background(), uploadPayload(t, "e1", "a1", "u1", validKey))
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("err=%v want substring %q", err, tt.wantErr)
+			}
+			if got := errors.Is(err, domain.ErrPermanent); got != tt.permanent {
+				t.Fatalf("permanent=%v want=%v err=%v", got, tt.permanent, err)
+			}
+		})
+	}
+}
+
+func TestHandleWithRetryDefaultsToSingleAttempt(t *testing.T) {
+	t.Parallel()
+	store := &fakeWorkerStore{objects: map[string][]byte{}, getErr: errors.New("storage down")}
+	metrics := telemetry.NewMetrics()
+	worker := NewWorker(&fakeWorkerAvatarRepo{}, &fakeProcessedEvents{seen: map[string]bool{}}, store, workerLogger(), metrics)
+
+	err := worker.HandleWithRetry(context.Background(), uploadPayload(t, "e1", "a1", "u1", "avatars/u1/a1/original.png"), 0)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if store.getCalls != 1 {
+		t.Fatalf("get calls=%d", store.getCalls)
+	}
+	if got := testutil.ToFloat64(metrics.AvatarProcessing.WithLabelValues("error")); got != 1 {
+		t.Fatalf("error count=%v", got)
+	}
+}
+
+func TestHandleWithRetryStopsWhenContextCanceledDuringBackoff(t *testing.T) {
+	t.Parallel()
+	store := &fakeWorkerStore{objects: map[string][]byte{}, getErr: errors.New("storage down")}
+	worker := NewWorker(&fakeWorkerAvatarRepo{}, &fakeProcessedEvents{seen: map[string]bool{}}, store, workerLogger(), telemetry.NewMetrics())
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+
+	err := worker.HandleWithRetry(ctx, uploadPayload(t, "e1", "a1", "u1", "avatars/u1/a1/original.png"), 3)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err=%v", err)
 	}
 }

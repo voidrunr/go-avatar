@@ -3,6 +3,7 @@ package s3
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -18,6 +19,7 @@ import (
 
 type Storage struct {
 	client         *minio.Client
+	listObjects    func(context.Context, string, minio.ListObjectsOptions) <-chan minio.ObjectInfo
 	bucket         string
 	publicEndpoint string
 }
@@ -40,7 +42,12 @@ func New(endpoint, accessKey, secretKey, bucket, region string, useSSL bool, pub
 	if err != nil {
 		return nil, fmt.Errorf("minio client: %w", err)
 	}
-	return &Storage{client: cl, bucket: bucket, publicEndpoint: publicEndpoint}, nil
+	return &Storage{
+		client:         cl,
+		listObjects:    cl.ListObjects,
+		bucket:         bucket,
+		publicEndpoint: publicEndpoint,
+	}, nil
 }
 
 func (s *Storage) EnsureBucket(ctx context.Context) error {
@@ -120,6 +127,35 @@ func (s *Storage) PresignGet(ctx context.Context, key string, ttl time.Duration)
 		return "", fmt.Errorf("presign: %w", err)
 	}
 	return u.String(), nil
+}
+
+func (s *Storage) Usage(ctx context.Context) (int64, error) {
+	ctx, span := otel.Tracer("go-avatar/storage/s3").Start(ctx, "s3.bucket_usage")
+	defer span.End()
+	if s.listObjects == nil {
+		return 0, errors.New("storage list objects is not configured")
+	}
+	listCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	total, err := sumObjectSizes(s.listObjects(listCtx, s.bucket, minio.ListObjectsOptions{Recursive: true}))
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return 0, err
+	}
+	span.SetAttributes(attribute.Int64("s3.bytes", total))
+	return total, nil
+}
+
+func sumObjectSizes(objects <-chan minio.ObjectInfo) (int64, error) {
+	var total int64
+	for obj := range objects {
+		if obj.Err != nil {
+			return 0, fmt.Errorf("list objects: %w", obj.Err)
+		}
+		total += obj.Size
+	}
+	return total, nil
 }
 
 func (s *Storage) Health(ctx context.Context) error {

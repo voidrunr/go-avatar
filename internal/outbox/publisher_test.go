@@ -9,12 +9,15 @@ import (
 	"time"
 
 	"github.com/voidrunr/go-avatar/internal/domain"
+	"github.com/voidrunr/go-avatar/internal/telemetry"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type fakeRepo struct {
 	events      []domain.OutboxEvent
 	claimErr    error
 	sent        []string
+	sentErr     error
 	failed      []string
 	nextAttempt time.Time
 }
@@ -31,7 +34,7 @@ func (f *fakeRepo) ClaimOutboxPending(_ context.Context, limit int) ([]domain.Ou
 
 func (f *fakeRepo) MarkOutboxSent(_ context.Context, id string) error {
 	f.sent = append(f.sent, id)
-	return nil
+	return f.sentErr
 }
 
 func (f *fakeRepo) MarkOutboxFailed(_ context.Context, id string, next time.Time) error {
@@ -41,12 +44,14 @@ func (f *fakeRepo) MarkOutboxFailed(_ context.Context, id string, next time.Time
 }
 
 type fakePublisher struct {
-	err    error
-	events []domain.OutboxEvent
+	err          error
+	events       []domain.OutboxEvent
+	spanContexts []trace.SpanContext
 }
 
-func (f *fakePublisher) Publish(_ context.Context, event domain.OutboxEvent) error {
+func (f *fakePublisher) Publish(ctx context.Context, event domain.OutboxEvent) error {
 	f.events = append(f.events, event)
+	f.spanContexts = append(f.spanContexts, trace.SpanContextFromContext(ctx))
 	return f.err
 }
 
@@ -97,6 +102,40 @@ func TestPublishOnceMarksFailed(t *testing.T) {
 	}
 }
 
+func TestPublishOnceExtractsTraceParentAtEventBoundary(t *testing.T) {
+	shutdown, err := telemetry.SetupTraces(context.Background(), telemetry.Config{})
+	if err != nil {
+		t.Fatalf("setup traces: %v", err)
+	}
+	defer func() { _ = shutdown(context.Background()) }()
+
+	const traceParent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	repo := &fakeRepo{events: []domain.OutboxEvent{{
+		ID:          "o1",
+		EventID:     "e1",
+		TraceParent: traceParent,
+	}}}
+	publisher := &fakePublisher{}
+	worker := New(repo, publisher, discardLogger(), time.Hour, 10)
+
+	if err := worker.PublishOnce(context.Background()); err != nil {
+		t.Fatalf("publish once: %v", err)
+	}
+	if len(publisher.spanContexts) != 1 {
+		t.Fatalf("span contexts=%d", len(publisher.spanContexts))
+	}
+	sc := publisher.spanContexts[0]
+	if !sc.IsValid() || !sc.IsRemote() {
+		t.Fatalf("span context valid=%v remote=%v", sc.IsValid(), sc.IsRemote())
+	}
+	if got, want := sc.TraceID().String(), "4bf92f3577b34da6a3ce929d0e0e4736"; got != want {
+		t.Fatalf("trace id=%s want %s", got, want)
+	}
+	if got, want := sc.SpanID().String(), "00f067aa0ba902b7"; got != want {
+		t.Fatalf("span id=%s want %s", got, want)
+	}
+}
+
 func TestPublishOnceClaimError(t *testing.T) {
 	t.Parallel()
 	want := errors.New("database down")
@@ -126,5 +165,52 @@ func TestBackoff(t *testing.T) {
 				t.Fatalf("got=%v want=%v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestNewDefaults(t *testing.T) {
+	t.Parallel()
+	worker := New(&fakeRepo{}, &fakePublisher{}, discardLogger(), 0, 0)
+	if worker.interval != 2*time.Second || worker.batch != 20 {
+		t.Fatalf("interval=%v batch=%d", worker.interval, worker.batch)
+	}
+}
+
+func TestRunPollsUntilContextCanceled(t *testing.T) {
+	t.Parallel()
+	worker := New(&fakeRepo{claimErr: errors.New("database down")}, &fakePublisher{}, discardLogger(), time.Millisecond, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		worker.Run(ctx)
+		close(done)
+	}()
+
+	time.Sleep(10 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("outbox worker did not stop after context cancellation")
+	}
+}
+
+func TestPublishOnceLogsMarkSentErrorAndContinues(t *testing.T) {
+	t.Parallel()
+	repo := &fakeRepo{
+		events: []domain.OutboxEvent{
+			{ID: "o1", EventID: "e1"},
+			{ID: "o2", EventID: "e2"},
+		},
+		sentErr: errors.New("mark sent failed"),
+	}
+	publisher := &fakePublisher{}
+	worker := New(repo, publisher, discardLogger(), time.Hour, 10)
+
+	if err := worker.PublishOnce(context.Background()); err != nil {
+		t.Fatalf("publish once: %v", err)
+	}
+	if len(publisher.events) != 2 || len(repo.sent) != 2 {
+		t.Fatalf("published=%d sent=%v", len(publisher.events), repo.sent)
 	}
 }

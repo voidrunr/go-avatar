@@ -57,6 +57,9 @@ restart: ## restart app services
 up-obs: ## start observability stack
 	HOST_UID=$(HOST_UID) HOST_GID=$(HOST_GID) $(COMPOSE) -f docker-compose.yml -f docker-compose.observability.yml up -d
 
+rebuild-obs: ## rebuild
+	HOST_UID=$(HOST_UID) HOST_GID=$(HOST_GID) $(COMPOSE) -f docker-compose.yml -f docker-compose.observability.yml up -d --build api worker
+
 down-obs: ## stop observability stack
 	HOST_UID=$(HOST_UID) HOST_GID=$(HOST_GID) $(COMPOSE) -f docker-compose.yml -f docker-compose.observability.yml down -v
 
@@ -72,4 +75,4 @@ web-build: ## build web frontend
 web-test: ## run web tests
 	npm --prefix web test
 
-.PHONY: help build run-api run-worker test cover lint vet fmt up down logs ps restart up-obs down-obs clean web-install web-build web-test
+.PHONY: help build run-api run-worker test cover lint vet fmt up down logs ps restart up-obs rebuild-obs down-obs clean web-install web-build web-test
