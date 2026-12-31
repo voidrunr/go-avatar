@@ -25,6 +25,10 @@ exporters:
       insecure: true
   prometheus:
     endpoint: 0.0.0.0:9090
+  elasticsearch/logs:
+    endpoints: ["http://opensearch:9200"]
+    logs_index: go-avatar-logs
+    timeout: 5s
 
 service:
   telemetry:
@@ -39,3 +43,7 @@ service:
       receivers: [otlp]
       processors: [batch]
       exporters: [prometheus, debug]
+    logs:
+      receivers: [otlp]
+      processors: [resource, batch]
+      exporters: [elasticsearch/logs, debug]

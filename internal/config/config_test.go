@@ -17,6 +17,7 @@ func TestLoadUsesEnvironmentOverrides(t *testing.T) {
 	t.Setenv(EnvOTLPEndpoint, "http://collector:4318")
 	t.Setenv(EnvOTelInsecure, "false")
 	t.Setenv(EnvServiceName, "go-avatar-test")
+	t.Setenv(EnvServiceVersion, "1.2.3")
 	t.Setenv(EnvEnvironment, "test")
 
 	cfg := Load(false)
@@ -36,14 +37,15 @@ func TestLoadUsesEnvironmentOverrides(t *testing.T) {
 	if cfg.UploadMaxBytes != 1<<20 {
 		t.Fatalf("max bytes=%d", cfg.UploadMaxBytes)
 	}
-	if cfg.OTLPEndpoint != "http://collector:4318" || cfg.ServiceName != "go-avatar-test" || cfg.Environment != "test" {
-		t.Fatalf("telemetry endpoint=%s service=%s env=%s", cfg.OTLPEndpoint, cfg.ServiceName, cfg.Environment)
+	if cfg.OTLPEndpoint != "http://collector:4318" || cfg.ServiceName != "go-avatar-test" || cfg.ServiceVersion != "1.2.3" || cfg.Environment != "test" {
+		t.Fatalf("telemetry endpoint=%s service=%s version=%s env=%s", cfg.OTLPEndpoint, cfg.ServiceName, cfg.ServiceVersion, cfg.Environment)
 	}
 }
 
 func TestLoadDefaults(t *testing.T) {
 	t.Setenv(EnvOTLPEndpoint, "")
 	t.Setenv(EnvOTelInsecure, "")
+	t.Setenv(EnvServiceVersion, "")
 	cfg := Load(false)
 	if cfg.JWTTTL != 24*time.Hour {
 		t.Fatalf("jwt ttl=%v", cfg.JWTTTL)
@@ -53,5 +55,8 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.UploadMaxBytes != 5<<20 {
 		t.Fatalf("max bytes=%d", cfg.UploadMaxBytes)
+	}
+	if cfg.ServiceVersion != "dev" {
+		t.Fatalf("version=%s", cfg.ServiceVersion)
 	}
 }

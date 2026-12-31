@@ -120,7 +120,7 @@ func avatarValues() []any {
 
 func outboxValues() []any {
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	return []any{"o1", "e1", "a1", "avatar.uploaded", []byte(`{"event_id":"e1"}`), "processing", 1, now, now}
+	return []any{"o1", "e1", "a1", "avatar.uploaded", []byte(`{"event_id":"e1"}`), "", "processing", 1, now, now}
 }
 
 func TestStoreUserOperations(t *testing.T) {

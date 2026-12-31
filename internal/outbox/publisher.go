@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/voidrunr/go-avatar/internal/domain"
+	"github.com/voidrunr/go-avatar/internal/telemetry"
 )
 
 type Repo interface {
@@ -41,7 +42,7 @@ func (w *Worker) Run(ctx context.Context) {
 	defer ticker.Stop()
 	for {
 		if err := w.PublishOnce(ctx); err != nil && ctx.Err() == nil {
-			w.log.Error("outbox publish", "err", err)
+			w.log.ErrorContext(ctx, "outbox publish", "err", err)
 		}
 		select {
 		case <-ctx.Done():
@@ -57,14 +58,15 @@ func (w *Worker) PublishOnce(ctx context.Context) error {
 		return err
 	}
 	for _, ev := range events {
-		if err := w.publisher.Publish(ctx, ev); err != nil {
+		evCtx := telemetry.ExtractTraceParent(ctx, ev.TraceParent)
+		if err := w.publisher.Publish(evCtx, ev); err != nil {
 			next := time.Now().Add(backoff(ev.Attempts))
-			w.log.Error("publish outbox event", "err", err, "event_id", ev.EventID, "attempts", ev.Attempts)
+			w.log.ErrorContext(evCtx, "publish outbox event", "err", err, "event_id", ev.EventID, "attempts", ev.Attempts)
 			_ = w.repo.MarkOutboxFailed(ctx, ev.ID, next)
 			continue
 		}
 		if err := w.repo.MarkOutboxSent(ctx, ev.ID); err != nil {
-			w.log.Error("mark outbox sent", "err", err, "event_id", ev.EventID)
+			w.log.ErrorContext(evCtx, "mark outbox sent", "err", err, "event_id", ev.EventID)
 		}
 	}
 	return nil

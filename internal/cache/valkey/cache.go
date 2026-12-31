@@ -6,6 +6,9 @@ import (
 	"time"
 
 	"github.com/valkey-io/valkey-go"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
 
 type Cache struct {
@@ -27,29 +30,52 @@ func New(addr, password string, db int) (*Cache, error) {
 func (c *Cache) Close() { c.client.Close() }
 
 func (c *Cache) Get(ctx context.Context, key string) ([]byte, bool, error) {
+	ctx, span := otel.Tracer("go-avatar/cache/valkey").Start(ctx, "valkey.get")
+	defer span.End()
+	span.SetAttributes(attribute.String("db.system", "valkey"), attribute.String("db.operation", "GET"))
 	cmd := c.client.B().Get().Key(key).Build()
 	resp := c.client.Do(ctx, cmd)
 	if err := resp.Error(); err != nil {
 		if valkey.IsValkeyNil(err) {
 			return nil, false, nil
 		}
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		return nil, false, err
 	}
 	b, err := resp.AsBytes()
 	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		return nil, false, err
 	}
 	return b, true, nil
 }
 
 func (c *Cache) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {
+	ctx, span := otel.Tracer("go-avatar/cache/valkey").Start(ctx, "valkey.set")
+	defer span.End()
+	span.SetAttributes(attribute.String("db.system", "valkey"), attribute.String("db.operation", "SET"))
 	cmd := c.client.B().Set().Key(key).Value(valkey.BinaryString(value)).Ex(ttl).Build()
-	return c.client.Do(ctx, cmd).Error()
+	err := c.client.Do(ctx, cmd).Error()
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	}
+	return err
 }
 
 func (c *Cache) Delete(ctx context.Context, key string) error {
+	ctx, span := otel.Tracer("go-avatar/cache/valkey").Start(ctx, "valkey.del")
+	defer span.End()
+	span.SetAttributes(attribute.String("db.system", "valkey"), attribute.String("db.operation", "DEL"))
 	cmd := c.client.B().Del().Key(key).Build()
-	return c.client.Do(ctx, cmd).Error()
+	err := c.client.Do(ctx, cmd).Error()
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	}
+	return err
 }
 
 var allowScript = valkey.NewLuaScript(`local key = KEYS[1]
@@ -76,6 +102,9 @@ redis.call('PEXPIRE', key, ttl_ms)
 return {allowed, retry_ms}`)
 
 func (c *Cache) Allow(ctx context.Context, key string, rps int, burst int, now time.Time) (bool, time.Duration, error) {
+	ctx, span := otel.Tracer("go-avatar/cache/valkey").Start(ctx, "valkey.rate_limit")
+	defer span.End()
+	span.SetAttributes(attribute.String("db.system", "valkey"), attribute.String("db.operation", "EVAL"))
 	refillMS := max(int64(time.Second/time.Millisecond)/int64(rps), 1)
 	ttlMS := int64(burst) * 2000
 	resp := allowScript.Exec(ctx, c.client, []string{key}, []string{
@@ -84,24 +113,36 @@ func (c *Cache) Allow(ctx context.Context, key string, rps int, burst int, now t
 		fmt.Sprintf("%d", burst),
 		fmt.Sprintf("%d", ttlMS),
 	})
-	if err := resp.Error(); err != nil {
+	fail := func(err error) (bool, time.Duration, error) {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 		return false, 0, err
+	}
+	if err := resp.Error(); err != nil {
+		return fail(err)
 	}
 	arr, err := resp.ToArray()
 	if err != nil || len(arr) < 2 {
-		return false, 0, fmt.Errorf("unexpected rate limit response")
+		return fail(fmt.Errorf("unexpected rate limit response"))
 	}
 	allowed, err := arr[0].AsInt64()
 	if err != nil {
-		return false, 0, err
+		return fail(err)
 	}
 	retryMS, err := arr[1].AsInt64()
 	if err != nil {
-		return false, 0, err
+		return fail(err)
 	}
 	return allowed == 1, time.Duration(retryMS) * time.Millisecond, nil
 }
 
 func (c *Cache) Ping(ctx context.Context) error {
-	return c.client.Do(ctx, c.client.B().Ping().Build()).Error()
+	ctx, span := otel.Tracer("go-avatar/cache/valkey").Start(ctx, "valkey.ping")
+	defer span.End()
+	err := c.client.Do(ctx, c.client.B().Ping().Build()).Error()
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	}
+	return err
 }

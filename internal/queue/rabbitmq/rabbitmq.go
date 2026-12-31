@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"sync"
@@ -12,6 +13,10 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/voidrunr/go-avatar/internal/domain"
+	"github.com/voidrunr/go-avatar/internal/telemetry"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -52,23 +57,36 @@ func declareTopology(ch *amqp.Channel, queue string) error {
 }
 
 func dial(ctx context.Context, url string) (*amqp.Connection, *amqp.Channel, error) {
+	conn, ch, _, err := dialTracked(ctx, url)
+	return conn, ch, err
+}
+
+func dialTracked(ctx context.Context, url string) (*amqp.Connection, *amqp.Channel, net.Conn, error) {
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	var raw net.Conn
 	conn, err := amqp.DialConfig(url, amqp.Config{
 		Heartbeat: 10 * time.Second,
 		Locale:    "en_US",
 		Dial: func(network, addr string) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, addr)
+			c, err := dialer.DialContext(ctx, network, addr)
+			if err == nil {
+				raw = c
+			}
+			return c, err
 		},
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("rabbit dial: %w", err)
+		return nil, nil, nil, fmt.Errorf("rabbit dial: %w", err)
 	}
 	ch, err := conn.Channel()
 	if err != nil {
 		_ = conn.Close()
-		return nil, nil, fmt.Errorf("rabbit channel: %w", err)
+		if raw != nil {
+			_ = raw.Close()
+		}
+		return nil, nil, nil, fmt.Errorf("rabbit channel: %w", err)
 	}
-	return conn, ch, nil
+	return conn, ch, raw, nil
 }
 
 type Publisher struct {
@@ -77,6 +95,11 @@ type Publisher struct {
 	queue string
 	conn  *amqp.Connection
 	ch    *amqp.Channel
+
+	probeMu   sync.Mutex
+	probeConn *amqp.Connection
+	probeCh   *amqp.Channel
+	probeRaw  net.Conn
 }
 
 func NewPublisher(url, queue string) (*Publisher, error) {
@@ -94,13 +117,32 @@ func NewPublisher(url, queue string) (*Publisher, error) {
 	return &Publisher{url: url, queue: queue, conn: conn, ch: ch}, nil
 }
 
+func startPublishSpan(ctx context.Context, queue, messageID string) (context.Context, trace.Span) {
+	return otel.Tracer("go-avatar/queue/rabbitmq").Start(ctx, "rabbitmq.publish",
+		trace.WithSpanKind(trace.SpanKindProducer),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "rabbitmq"),
+			attribute.String("messaging.destination.name", queue),
+			attribute.String("messaging.message.id", messageID),
+			attribute.String("messaging.operation", "publish"),
+		),
+	)
+}
+
 func (p *Publisher) Publish(ctx context.Context, event domain.OutboxEvent) error {
+	ctx, span := startPublishSpan(ctx, p.queue, event.EventID)
+	defer span.End()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.ensure(ctx); err != nil {
+		telemetry.RecordSpanError(span, err)
 		return err
+	}
+	headers := amqp.Table{}
+	if traceParent := telemetry.InjectTraceParent(ctx); traceParent != "" {
+		headers["traceparent"] = traceParent
 	}
 	err := p.ch.PublishWithContext(ctx, "", p.queue, false, false, amqp.Publishing{
 		ContentType:  "application/json",
@@ -108,10 +150,12 @@ func (p *Publisher) Publish(ctx context.Context, event domain.OutboxEvent) error
 		MessageId:    event.EventID,
 		Type:         event.EventType,
 		Timestamp:    time.Now().UTC(),
+		Headers:      headers,
 		Body:         event.Payload,
 	})
 	if err != nil {
 		p.resetLocked()
+		telemetry.RecordSpanError(span, err)
 		return err
 	}
 	return nil
@@ -147,39 +191,102 @@ func (p *Publisher) resetLocked() {
 }
 
 func (p *Publisher) Health(ctx context.Context) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if err := p.ensure(ctx); err != nil {
-		return err
+	_, err := p.probe(ctx)
+	return err
+}
+
+func (p *Publisher) QueueDepth(ctx context.Context) (int, error) {
+	q, err := p.probe(ctx)
+	if err != nil {
+		return 0, err
 	}
-	conn := p.conn
-	done := make(chan error, 1)
+	return q.Messages, nil
+}
+
+func (p *Publisher) probe(ctx context.Context) (amqp.Queue, error) {
+	if err := ctx.Err(); err != nil {
+		return amqp.Queue{}, err
+	}
+	p.probeMu.Lock()
+	defer p.probeMu.Unlock()
+	if err := p.ensureProbeLocked(ctx); err != nil {
+		return amqp.Queue{}, err
+	}
+	ch := p.probeCh
+	q, err := runProbeRPC(ctx, p.abortProbeLocked, func() (amqp.Queue, error) {
+		return ch.QueueDeclarePassive(p.queue, true, false, false, false, nil)
+	})
+	if err != nil {
+		p.resetProbeLocked()
+		return amqp.Queue{}, err
+	}
+	return q, nil
+}
+
+type probeResult struct {
+	q   amqp.Queue
+	err error
+}
+
+func runProbeRPC(ctx context.Context, onCancel func(), rpc func() (amqp.Queue, error)) (amqp.Queue, error) {
+	resultCh := make(chan probeResult, 1)
 	go func() {
-		ch, err := conn.Channel()
-		if err != nil {
-			done <- err
-			return
-		}
-		defer func() { _ = ch.Close() }()
-		_, err = ch.QueueDeclarePassive(p.queue, true, false, false, false, nil)
-		done <- err
+		q, err := rpc()
+		resultCh <- probeResult{q: q, err: err}
 	}()
 	select {
-	case err := <-done:
-		if err != nil {
-			p.resetLocked()
-		}
-		return err
+	case res := <-resultCh:
+		return res.q, res.err
 	case <-ctx.Done():
-		p.resetLocked()
-		return ctx.Err()
+		onCancel()
+		return amqp.Queue{}, ctx.Err()
+	}
+}
+
+func (p *Publisher) ensureProbeLocked(ctx context.Context) error {
+	if p.probeCh != nil && !p.probeCh.IsClosed() && p.probeConn != nil && !p.probeConn.IsClosed() {
+		return nil
+	}
+	p.resetProbeLocked()
+	conn, ch, raw, err := dialTracked(ctx, p.url)
+	if err != nil {
+		return err
+	}
+	p.probeConn, p.probeCh, p.probeRaw = conn, ch, raw
+	return nil
+}
+
+func (p *Publisher) abortProbeLocked() {
+	if p.probeRaw != nil {
+		_ = p.probeRaw.Close()
+		p.probeRaw = nil
+	}
+	p.probeCh = nil
+	p.probeConn = nil
+}
+
+func (p *Publisher) resetProbeLocked() {
+	if p.probeRaw != nil {
+		_ = p.probeRaw.Close()
+		p.probeRaw = nil
+	}
+	if p.probeCh != nil {
+		_ = p.probeCh.Close()
+		p.probeCh = nil
+	}
+	if p.probeConn != nil {
+		_ = p.probeConn.Close()
+		p.probeConn = nil
 	}
 }
 
 func (p *Publisher) Close() error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.resetLocked()
+	p.mu.Unlock()
+	p.probeMu.Lock()
+	p.resetProbeLocked()
+	p.probeMu.Unlock()
 	return nil
 }
 
@@ -203,7 +310,7 @@ func (c *Consumer) Consume(ctx context.Context, handler func(context.Context, []
 		if err == nil || ctx.Err() != nil {
 			return nil
 		}
-		c.log.Error("consumer disconnected, reconnecting", "err", err, "backoff", backoff.String())
+		c.log.ErrorContext(ctx, "consumer disconnected, reconnecting", "err", err, "backoff", backoff.String())
 		select {
 		case <-ctx.Done():
 			return nil
@@ -260,49 +367,92 @@ func (c *Consumer) consumeOnce(ctx context.Context, handler func(context.Context
 }
 
 func (c *Consumer) handleDelivery(ctx context.Context, ch *amqp.Channel, msg amqp.Delivery, handler func(context.Context, []byte) error) error {
-	hctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	err := handler(hctx, msg.Body)
+	traceCtx := ctx
+	if tp, ok := msg.Headers["traceparent"].(string); ok {
+		traceCtx = telemetry.ExtractTraceParent(traceCtx, tp)
+	}
+	traceCtx, span := otel.Tracer("go-avatar/queue/rabbitmq").Start(traceCtx, "rabbitmq.consume",
+		trace.WithSpanKind(trace.SpanKindConsumer),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "rabbitmq"),
+			attribute.String("messaging.destination.name", c.queue),
+			attribute.String("messaging.message.id", msg.MessageId),
+			attribute.String("messaging.operation", "process"),
+		),
+	)
+	defer span.End()
+	processCtx, cancel := context.WithTimeout(traceCtx, 30*time.Second)
+	err := handler(processCtx, msg.Body)
 	cancel()
+	telemetry.RecordSpanError(span, err)
 	if err == nil {
-		return msg.Ack(false)
+		ackErr := msg.Ack(false)
+		telemetry.RecordSpanError(span, ackErr)
+		return ackErr
 	}
 	if ctx.Err() != nil {
-		return msg.Nack(false, true)
+		nackErr := msg.Nack(false, true)
+		telemetry.RecordSpanError(span, nackErr)
+		return nackErr
 	}
+	failureErr := c.handleFailure(traceCtx, msg, err, func(traceCtx context.Context, queue string, msg amqp.Delivery, retry int, reason string) error {
+		return republish(traceCtx, ch, queue, msg, retry, reason)
+	})
+	telemetry.RecordSpanError(span, failureErr)
+	return failureErr
+}
 
+type publishFunc func(context.Context, string, amqp.Delivery, int, string) error
+
+func (c *Consumer) handleFailure(traceCtx context.Context, msg amqp.Delivery, err error, publish publishFunc) error {
 	current := retryCount(msg.Headers)
 	next := current + 1
 	if errors.Is(err, domain.ErrPermanent) || next > len(retrySpecs) {
-		c.log.Error("sending message to dlq", "message_id", msg.MessageId, "retry_count", current, "err", err)
-		if err := republish(ctx, ch, c.queue+dlqSuffix, msg, current, err.Error()); err != nil {
+		c.log.ErrorContext(traceCtx, "sending message to dlq", "message_id", msg.MessageId, "retry_count", current, "err", err)
+		if err := publish(traceCtx, c.queue+dlqSuffix, msg, current, err.Error()); err != nil {
 			_ = msg.Nack(false, true)
 			return fmt.Errorf("publish dlq: %w", err)
 		}
 		return msg.Ack(false)
 	}
 	spec := retrySpecs[next-1]
-	c.log.Warn("retrying message", "message_id", msg.MessageId, "retry_count", next, "delay", spec.delay.String(), "err", err)
-	if err := republish(ctx, ch, c.queue+spec.suffix, msg, next, err.Error()); err != nil {
+	c.log.WarnContext(traceCtx, "retrying message", "message_id", msg.MessageId, "retry_count", next, "delay", spec.delay.String(), "err", err)
+	if err := publish(traceCtx, c.queue+spec.suffix, msg, next, err.Error()); err != nil {
 		_ = msg.Nack(false, true)
 		return fmt.Errorf("publish retry: %w", err)
 	}
 	return msg.Ack(false)
 }
 
-func republish(ctx context.Context, ch *amqp.Channel, queue string, msg amqp.Delivery, retry int, reason string) error {
-	headers := msg.Headers
-	if headers == nil {
-		headers = amqp.Table{}
+type messagePublisher interface {
+	PublishWithContext(context.Context, string, string, bool, bool, amqp.Publishing) error
+}
+
+func republishHeaders(ctx context.Context, headers amqp.Table, retry int, reason string) amqp.Table {
+	copied := make(amqp.Table, len(headers)+3)
+	maps.Copy(copied, headers)
+	copied[retryHeader] = int32(retry)
+	copied[reasonHeader] = reason
+	delete(copied, "traceparent")
+	if trace.SpanContextFromContext(ctx).IsValid() {
+		if traceParent := telemetry.InjectTraceParent(ctx); traceParent != "" {
+			copied["traceparent"] = traceParent
+		}
 	}
-	headers[retryHeader] = int32(retry)
-	headers[reasonHeader] = reason
+	return copied
+}
+
+func republish(ctx context.Context, ch messagePublisher, queue string, msg amqp.Delivery, retry int, reason string) error {
+	ctx, span := startPublishSpan(ctx, queue, msg.MessageId)
+	defer span.End()
+	headers := republishHeaders(ctx, msg.Headers, retry, reason)
 	contentType := msg.ContentType
 	if contentType == "" {
 		contentType = "application/json"
 	}
 	pubCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return ch.PublishWithContext(pubCtx, "", queue, false, false, amqp.Publishing{
+	err := ch.PublishWithContext(pubCtx, "", queue, false, false, amqp.Publishing{
 		ContentType:  contentType,
 		DeliveryMode: amqp.Persistent,
 		MessageId:    msg.MessageId,
@@ -311,6 +461,8 @@ func republish(ctx context.Context, ch *amqp.Channel, queue string, msg amqp.Del
 		Headers:      headers,
 		Body:         msg.Body,
 	})
+	telemetry.RecordSpanError(span, err)
+	return err
 }
 
 func retryCount(headers amqp.Table) int {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/exaring/otelpgx"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -28,6 +29,7 @@ func New(ctx context.Context, dsn string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse dsn: %w", err)
 	}
+	cfg.ConnConfig.Tracer = otelpgx.NewTracer()
 	cfg.MaxConns = 10
 	cfg.MinConns = 1
 	cfg.MaxConnLifetime = 30 * time.Minute
@@ -229,9 +231,9 @@ func (s *Store) GetAvatarByShareToken(ctx context.Context, token string) (domain
 
 func (s *Store) CreateOutboxEvent(ctx context.Context, e domain.OutboxEvent) error {
 	_, err := s.runner(ctx).Exec(ctx,
-		`INSERT INTO outbox_events(id,event_id,aggregate_id,event_type,payload,status,attempts,available_at,created_at)
-		 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-		e.ID, e.EventID, e.AggregateID, e.EventType, e.Payload, e.Status, e.Attempts, e.AvailableAt, e.CreatedAt)
+		`INSERT INTO outbox_events(id,event_id,aggregate_id,event_type,payload,traceparent,status,attempts,available_at,created_at)
+		 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+		e.ID, e.EventID, e.AggregateID, e.EventType, e.Payload, e.TraceParent, e.Status, e.Attempts, e.AvailableAt, e.CreatedAt)
 	return err
 }
 
@@ -246,7 +248,7 @@ func (s *Store) ClaimOutboxPending(ctx context.Context, limit int) ([]domain.Out
 			FOR UPDATE SKIP LOCKED
 			LIMIT $1
 		)
-		RETURNING id,event_id,aggregate_id,event_type,payload,status,attempts,available_at,created_at`, limit)
+		RETURNING id,event_id,aggregate_id,event_type,payload,traceparent,status,attempts,available_at,created_at`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -254,7 +256,7 @@ func (s *Store) ClaimOutboxPending(ctx context.Context, limit int) ([]domain.Out
 	var out []domain.OutboxEvent
 	for rows.Next() {
 		var e domain.OutboxEvent
-		if err := rows.Scan(&e.ID, &e.EventID, &e.AggregateID, &e.EventType, &e.Payload, &e.Status, &e.Attempts, &e.AvailableAt, &e.CreatedAt); err != nil {
+		if err := rows.Scan(&e.ID, &e.EventID, &e.AggregateID, &e.EventType, &e.Payload, &e.TraceParent, &e.Status, &e.Attempts, &e.AvailableAt, &e.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, e)

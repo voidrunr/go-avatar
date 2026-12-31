@@ -9,6 +9,7 @@ import (
 
 type Config struct {
 	RunAddress       string
+	MetricsAddress   string
 	DatabaseURI      string
 	JWTSecret        string
 	JWTTTL           time.Duration
@@ -31,11 +32,13 @@ type Config struct {
 	OTLPEndpoint     string
 	OTelInsecure     bool
 	ServiceName      string
+	ServiceVersion   string
 	Environment      string
 }
 
 const (
 	EnvRunAddress       = "RUN_ADDRESS"
+	EnvMetricsAddress   = "METRICS_ADDR"
 	EnvDatabaseURI      = "DATABASE_URI"
 	EnvJWTSecret        = "JWT_SECRET"
 	EnvJWTTTL           = "JWT_TTL"
@@ -58,6 +61,7 @@ const (
 	EnvOTLPEndpoint     = "OTEL_EXPORTER_OTLP_ENDPOINT"
 	EnvOTelInsecure     = "OTEL_EXPORTER_OTLP_INSECURE"
 	EnvServiceName      = "SERVICE_NAME"
+	EnvServiceVersion   = "SERVICE_VERSION"
 	EnvEnvironment      = "ENVIRONMENT"
 )
 
@@ -117,6 +121,7 @@ func Load(parseArgs bool) Config {
 	}
 	return Config{
 		RunAddress:       envOr(EnvRunAddress, *runAddr),
+		MetricsAddress:   envOr(EnvMetricsAddress, ":9091"),
 		DatabaseURI:      envOr(EnvDatabaseURI, *dbURI),
 		JWTSecret:        envOr(EnvJWTSecret, "dev-secret-change-me"),
 		JWTTTL:           envDuration(EnvJWTTTL, 24*time.Hour),
@@ -139,6 +144,7 @@ func Load(parseArgs bool) Config {
 		OTLPEndpoint:     os.Getenv(EnvOTLPEndpoint),
 		OTelInsecure:     envBool(EnvOTelInsecure, true),
 		ServiceName:      envOr(EnvServiceName, "go-avatar"),
+		ServiceVersion:   envOr(EnvServiceVersion, "dev"),
 		Environment:      envOr(EnvEnvironment, "dev"),
 	}
 }
