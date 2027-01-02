@@ -4,3 +4,5 @@ coverage.out
 coverage.html
 web/node_modules/
 web/dist/
+
+rendered.yaml

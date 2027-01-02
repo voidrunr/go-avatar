@@ -1,0 +1,227 @@
+{{- if .Values.observability.enabled -}}
+{{- $fullname := include "go-avatar.fullname" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-otel-collector
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "go-avatar.componentLabels" (dict "root" . "component" "otel-collector") | nindent 4 }}
+data:
+  otel-collector.yml: |
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+          http:
+            endpoint: 0.0.0.0:4318
+
+    processors:
+      batch:
+        timeout: 5s
+        send_batch_size: 512
+      resource:
+        attributes:
+          - key: service.namespace
+            value: go-avatar
+            action: upsert
+
+    exporters:
+      debug:
+        verbosity: normal
+      otlp/jaeger:
+        endpoint: {{ $fullname }}-jaeger:4317
+        tls:
+          insecure: true
+      prometheus:
+        endpoint: 0.0.0.0:9090
+      elasticsearch/logs:
+        endpoints: ["http://{{ $fullname }}-opensearch:{{ .Values.observability.opensearch.port }}"]
+        logs_index: go-avatar-logs
+        timeout: 5s
+
+    service:
+      telemetry:
+        logs:
+          level: info
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [resource, batch]
+          exporters: [otlp/jaeger, debug]
+        metrics:
+          receivers: [otlp]
+          processors: [batch]
+          exporters: [prometheus, debug]
+        logs:
+          receivers: [otlp]
+          processors: [resource, batch]
+          exporters: [elasticsearch/logs, debug]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-prometheus
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "go-avatar.componentLabels" (dict "root" . "component" "prometheus") | nindent 4 }}
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: {{ .Values.observability.prometheus.scrapeInterval }}
+      evaluation_interval: {{ .Values.observability.prometheus.evaluationInterval }}
+
+    rule_files:
+      - /etc/prometheus/alerts.yml
+
+    alerting:
+      alertmanagers:
+        - static_configs:
+            - targets: ["{{ $fullname }}-alertmanager:{{ .Values.observability.alertmanager.port }}"]
+
+    scrape_configs:
+      - job_name: go-avatar-api
+        metrics_path: /metrics
+        static_configs:
+          - targets: ["{{ $fullname }}-api:{{ .Values.api.port }}"]
+      - job_name: go-avatar-worker
+        metrics_path: /metrics
+        static_configs:
+          - targets: ["{{ $fullname }}-worker:{{ .Values.worker.metricsPort }}"]
+      - job_name: otel-collector
+        static_configs:
+          - targets: ["{{ $fullname }}-otel-collector:9090"]
+  alerts.yml: |
+{{ .Files.Get "files/alerts.yml" | indent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-alertmanager
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "go-avatar.componentLabels" (dict "root" . "component" "alertmanager") | nindent 4 }}
+data:
+  alertmanager.yml: |
+    route:
+      receiver: webhook
+      group_by: ["alertname", "job"]
+      group_wait: 10s
+      group_interval: 30s
+      repeat_interval: 2h
+
+    receivers:
+      - name: webhook
+        webhook_configs:
+          - url: {{ .Values.observability.alertmanager.webhookURL | default (printf "http://%s-alert-webhook:5001/alerts" $fullname) }}
+            send_resolved: true
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-grafana-datasources
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "go-avatar.componentLabels" (dict "root" . "component" "grafana") | nindent 4 }}
+data:
+  datasources.yml: |
+    apiVersion: 1
+
+    datasources:
+      - name: Prometheus
+        uid: prometheus
+        type: prometheus
+        access: proxy
+        url: http://{{ $fullname }}-prometheus:{{ .Values.observability.prometheus.port }}
+        isDefault: true
+        editable: false
+      - name: Jaeger
+        uid: jaeger
+        type: jaeger
+        access: proxy
+        url: http://{{ $fullname }}-jaeger:16686
+        editable: false
+      - name: OpenSearch
+        uid: opensearch
+        type: elasticsearch
+        access: proxy
+        url: http://{{ $fullname }}-opensearch:{{ .Values.observability.opensearch.port }}
+        database: go-avatar-logs*
+        jsonData:
+          timeField: "@timestamp"
+          version: "7.10.2"
+        editable: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-grafana-provisioning
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "go-avatar.componentLabels" (dict "root" . "component" "grafana") | nindent 4 }}
+data:
+  dashboards.yml: |
+    apiVersion: 1
+
+    providers:
+      - name: Go Avatar
+        orgId: 1
+        folder: Go Avatar
+        type: file
+        disableDeletion: false
+        updateIntervalSeconds: 30
+        options:
+          path: /var/lib/grafana/dashboards
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-grafana-dashboards
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "go-avatar.componentLabels" (dict "root" . "component" "grafana") | nindent 4 }}
+data:
+{{- range $path, $_ := .Files.Glob "files/dashboards/*.json" }}
+  {{ base $path }}: |-
+{{ $.Files.Get $path | indent 4 }}
+{{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-alert-webhook
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "go-avatar.componentLabels" (dict "root" . "component" "alert-webhook") | nindent 4 }}
+data:
+  server.py: |
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            print(self.rfile.read(length).decode(), flush=True)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+
+    HTTPServer(("0.0.0.0", 5001), Handler).serve_forever()
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-opensearch-init
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "go-avatar.componentLabels" (dict "root" . "component" "opensearch-init") | nindent 4 }}
+data:
+  init.sh: |
+{{ .Files.Get "files/opensearch-init.sh" | indent 4 }}
+  dashboards.ndjson: |
+{{ .Files.Get "files/dashboards.ndjson" | indent 4 }}
+{{- end }}

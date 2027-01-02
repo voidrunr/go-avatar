@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "go-avatar.configMapName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "go-avatar.labels" . | nindent 4 }}
+data:
+  LOG_LEVEL: {{ .Values.app.logLevel | quote }}
+  ENVIRONMENT: {{ .Values.app.environment | quote }}
+  SERVICE_VERSION: {{ .Values.app.serviceVersion | quote }}
+  JWT_TTL: {{ .Values.app.jwtTTL | quote }}
+  COOKIE_SECURE: {{ .Values.app.cookieSecure | quote }}
+  RATE_LIMIT_RPS: {{ .Values.app.rateLimitRPS | quote }}
+  RATE_LIMIT_BURST: {{ .Values.app.rateLimitBurst | quote }}
+  UPLOAD_MAX_BYTES: {{ .Values.app.uploadMaxBytes | quote }}
+  RABBITMQ_QUEUE: {{ .Values.app.rabbitQueue | quote }}
+  S3_ENDPOINT: {{ include "go-avatar.s3Endpoint" . | quote }}
+  S3_PUBLIC_ENDPOINT: {{ include "go-avatar.s3PublicEndpoint" . | quote }}
+  S3_BUCKET: {{ .Values.app.s3Bucket | quote }}
+  S3_REGION: {{ .Values.app.s3Region | quote }}
+  S3_USE_SSL: {{ .Values.app.s3UseSSL | quote }}
+  VALKEY_ADDR: {{ printf "%s:%v" (include "go-avatar.valkeyHost" .) .Values.valkey.port | quote }}
+  OTEL_EXPORTER_OTLP_ENDPOINT: {{ include "go-avatar.otlpEndpoint" . | quote }}
+  OTEL_EXPORTER_OTLP_INSECURE: {{ .Values.app.otlpInsecure | quote }}

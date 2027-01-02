@@ -89,7 +89,7 @@ func TestAwaitWorkerConsumer(t *testing.T) {
 
 func TestNewWorkerMux(t *testing.T) {
 	t.Parallel()
-	mux := newWorkerMux(telemetry.NewMetrics())
+	mux := newWorkerMux(telemetry.NewMetrics(), nil)
 
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
@@ -98,9 +98,24 @@ func TestNewWorkerMux(t *testing.T) {
 	}
 
 	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "ok" {
+		t.Fatalf("readyz status=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "go_goroutines") {
 		t.Fatalf("metrics status=%d", rec.Code)
+	}
+
+	notReady := newWorkerMux(telemetry.NewMetrics(), func(context.Context) error {
+		return errors.New("dependency down")
+	})
+	rec = httptest.NewRecorder()
+	notReady.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("not ready status=%d", rec.Code)
 	}
 }
 

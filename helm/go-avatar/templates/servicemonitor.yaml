@@ -1,0 +1,26 @@
+{{- if .Values.serviceMonitor.enabled -}}
+{{- $fullname := include "go-avatar.fullname" . -}}
+{{- $monitors := list (dict "component" "api" "port" "http" "path" "/metrics") (dict "component" "worker" "port" "metrics" "path" "/metrics") -}}
+{{- range $m := $monitors }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ $fullname }}-{{ $m.component }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "go-avatar.componentLabels" (dict "root" $ "component" $m.component) | nindent 4 }}
+    {{- with $.Values.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "go-avatar.selectorLabels" (dict "root" $ "component" $m.component) | nindent 6 }}
+  endpoints:
+    - port: {{ $m.port }}
+      path: {{ $m.path }}
+      interval: {{ $.Values.serviceMonitor.interval }}
+      scrapeTimeout: {{ $.Values.serviceMonitor.scrapeTimeout }}
+{{- end }}
+{{- end }}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/exaring/otelpgx"
@@ -11,10 +12,12 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/voidrunr/go-avatar/internal/domain"
+	"github.com/voidrunr/go-avatar/internal/resilience"
 )
 
 type Store struct {
-	Pool *pgxpool.Pool
+	Pool    *pgxpool.Pool
+	breaker *resilience.Breaker
 }
 
 type ctxKey struct{}
@@ -41,15 +44,153 @@ func New(ctx context.Context, dsn string) (*Store, error) {
 		pool.Close()
 		return nil, fmt.Errorf("ping db: %w", err)
 	}
-	return &Store{Pool: pool}, nil
+	return &Store{Pool: pool, breaker: resilience.New(resilience.Config{Name: "postgres"})}, nil
 }
 
 func (s *Store) Close() { s.Pool.Close() }
+
+func isDependencyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, pgx.ErrNoRows) ||
+		errors.Is(err, domain.ErrNotFound) ||
+		errors.Is(err, domain.ErrUnauthorized) ||
+		errors.Is(err, domain.ErrForbidden) ||
+		errors.Is(err, domain.ErrConflict) ||
+		errors.Is(err, domain.ErrInvalidInput) ||
+		errors.Is(err, domain.ErrRateLimited) ||
+		errors.Is(err, domain.ErrUnsupportedMedia) ||
+		errors.Is(err, domain.ErrAvatarNotReady) ||
+		errors.Is(err, domain.ErrPermanent) {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		if pgErr.Code == "57014" {
+			return false
+		}
+		if strings.HasPrefix(pgErr.Code, "22") ||
+			strings.HasPrefix(pgErr.Code, "23") ||
+			strings.HasPrefix(pgErr.Code, "42") {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Store) complete(ctx context.Context, permit *resilience.Permit, err error) {
+	if permit == nil {
+		return
+	}
+	switch {
+	case resilience.IsCanceled(ctx, err):
+		permit.Cancel()
+	case !isDependencyError(err):
+		permit.Success()
+	default:
+		permit.Failure()
+	}
+}
+
+func (s *Store) Ping(ctx context.Context) (retErr error) {
+	permit, err := s.breaker.Allow()
+	if err != nil {
+		return err
+	}
+	defer func() { s.complete(ctx, permit, retErr) }()
+	return s.Pool.Ping(ctx)
+}
 
 type txRunner interface {
 	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+type breakerRunner struct {
+	store *Store
+	next  txRunner
+}
+
+func (r breakerRunner) Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error) {
+	permit, err := r.store.breaker.Allow()
+	if err != nil {
+		return pgconn.CommandTag{}, err
+	}
+	tag, err := r.next.Exec(ctx, sql, arguments...)
+	r.store.complete(ctx, permit, err)
+	return tag, err
+}
+
+func (r breakerRunner) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	permit, err := r.store.breaker.Allow()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := r.next.Query(ctx, sql, args...)
+	if err != nil {
+		r.store.complete(ctx, permit, err)
+		return nil, err
+	}
+	return &breakerRows{Rows: rows, store: r.store, ctx: ctx, permit: permit}, nil
+}
+
+func (r breakerRunner) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	permit, err := r.store.breaker.Allow()
+	if err != nil {
+		return failingRow{err: err}
+	}
+	return breakerRow{
+		row:    r.next.QueryRow(ctx, sql, args...),
+		store:  r.store,
+		ctx:    ctx,
+		permit: permit,
+	}
+}
+
+type breakerRow struct {
+	row    pgx.Row
+	store  *Store
+	ctx    context.Context
+	permit *resilience.Permit
+}
+
+func (r breakerRow) Scan(dest ...any) error {
+	err := r.row.Scan(dest...)
+	r.store.complete(r.ctx, r.permit, err)
+	return err
+}
+
+type failingRow struct{ err error }
+
+func (r failingRow) Scan(...any) error { return r.err }
+
+type breakerRows struct {
+	pgx.Rows
+	store  *Store
+	ctx    context.Context
+	permit *resilience.Permit
+}
+
+func (r *breakerRows) Scan(dest ...any) error {
+	err := r.Rows.Scan(dest...)
+	if err != nil {
+		r.store.complete(r.ctx, r.permit, err)
+	}
+	return err
+}
+
+func (r *breakerRows) Err() error {
+	err := r.Rows.Err()
+	r.store.complete(r.ctx, r.permit, err)
+	return err
+}
+
+func (r *breakerRows) Close() {
+	r.Rows.Close()
+	r.store.complete(r.ctx, r.permit, r.Rows.Err())
 }
 
 func (s *Store) runner(ctx context.Context) txRunner {
@@ -59,10 +200,15 @@ func (s *Store) runner(ctx context.Context) txRunner {
 	if tx, ok := ctx.Value(ctxKey{}).(pgx.Tx); ok {
 		return tx
 	}
-	return s.Pool
+	return breakerRunner{store: s, next: s.Pool}
 }
 
-func (s *Store) WithinTx(ctx context.Context, fn func(ctx context.Context) error) error {
+func (s *Store) WithinTx(ctx context.Context, fn func(ctx context.Context) error) (retErr error) {
+	permit, err := s.breaker.Allow()
+	if err != nil {
+		return err
+	}
+	defer func() { s.complete(ctx, permit, retErr) }()
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -72,7 +218,10 @@ func (s *Store) WithinTx(ctx context.Context, fn func(ctx context.Context) error
 		_ = tx.Rollback(ctx)
 		return err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (s *Store) CreateUser(ctx context.Context, user domain.User) error {

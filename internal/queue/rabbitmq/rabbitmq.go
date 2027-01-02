@@ -9,10 +9,12 @@ import (
 	"math/rand/v2"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/voidrunr/go-avatar/internal/domain"
+	"github.com/voidrunr/go-avatar/internal/resilience"
 	"github.com/voidrunr/go-avatar/internal/telemetry"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -100,6 +102,8 @@ type Publisher struct {
 	probeConn *amqp.Connection
 	probeCh   *amqp.Channel
 	probeRaw  net.Conn
+
+	breaker *resilience.Breaker
 }
 
 func NewPublisher(url, queue string) (*Publisher, error) {
@@ -114,7 +118,13 @@ func NewPublisher(url, queue string) (*Publisher, error) {
 		_ = conn.Close()
 		return nil, err
 	}
-	return &Publisher{url: url, queue: queue, conn: conn, ch: ch}, nil
+	return &Publisher{
+		url:     url,
+		queue:   queue,
+		conn:    conn,
+		ch:      ch,
+		breaker: resilience.New(resilience.Config{Name: "rabbitmq"}),
+	}, nil
 }
 
 func startPublishSpan(ctx context.Context, queue, messageID string) (context.Context, trace.Span) {
@@ -129,22 +139,28 @@ func startPublishSpan(ctx context.Context, queue, messageID string) (context.Con
 	)
 }
 
-func (p *Publisher) Publish(ctx context.Context, event domain.OutboxEvent) error {
+func (p *Publisher) Publish(ctx context.Context, event domain.OutboxEvent) (retErr error) {
 	ctx, span := startPublishSpan(ctx, p.queue, event.EventID)
 	defer span.End()
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	permit, err := p.breaker.Allow()
+	if err != nil {
+		telemetry.RecordSpanError(span, err)
+		return err
+	}
+	defer func() { p.complete(ctx, permit, retErr) }()
+	opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if err := p.ensure(ctx); err != nil {
+	if err := p.ensure(opCtx); err != nil {
 		telemetry.RecordSpanError(span, err)
 		return err
 	}
 	headers := amqp.Table{}
-	if traceParent := telemetry.InjectTraceParent(ctx); traceParent != "" {
+	if traceParent := telemetry.InjectTraceParent(opCtx); traceParent != "" {
 		headers["traceparent"] = traceParent
 	}
-	err := p.ch.PublishWithContext(ctx, "", p.queue, false, false, amqp.Publishing{
+	err = p.ch.PublishWithContext(opCtx, "", p.queue, false, false, amqp.Publishing{
 		ContentType:  "application/json",
 		DeliveryMode: amqp.Persistent,
 		MessageId:    event.EventID,
@@ -159,6 +175,20 @@ func (p *Publisher) Publish(ctx context.Context, event domain.OutboxEvent) error
 		return err
 	}
 	return nil
+}
+
+func (p *Publisher) complete(ctx context.Context, permit *resilience.Permit, err error) {
+	if permit == nil {
+		return
+	}
+	switch {
+	case resilience.IsCanceled(ctx, err):
+		permit.Cancel()
+	case err == nil:
+		permit.Success()
+	default:
+		permit.Failure()
+	}
 }
 
 func (p *Publisher) ensure(ctx context.Context) error {
@@ -203,10 +233,15 @@ func (p *Publisher) QueueDepth(ctx context.Context) (int, error) {
 	return q.Messages, nil
 }
 
-func (p *Publisher) probe(ctx context.Context) (amqp.Queue, error) {
+func (p *Publisher) probe(ctx context.Context) (_ amqp.Queue, retErr error) {
 	if err := ctx.Err(); err != nil {
 		return amqp.Queue{}, err
 	}
+	permit, err := p.breaker.Allow()
+	if err != nil {
+		return amqp.Queue{}, err
+	}
+	defer func() { p.complete(ctx, permit, retErr) }()
 	p.probeMu.Lock()
 	defer p.probeMu.Unlock()
 	if err := p.ensureProbeLocked(ctx); err != nil {
@@ -294,10 +329,15 @@ type Consumer struct {
 	url   string
 	queue string
 	log   *slog.Logger
+	ready atomic.Bool
 }
 
 func NewConsumer(url, queue string, log *slog.Logger) *Consumer {
 	return &Consumer{url: url, queue: queue, log: log}
+}
+
+func (c *Consumer) Ready() bool {
+	return c != nil && c.ready.Load()
 }
 
 func (c *Consumer) Consume(ctx context.Context, handler func(context.Context, []byte) error) error {
@@ -324,6 +364,8 @@ func (c *Consumer) Consume(ctx context.Context, handler func(context.Context, []
 }
 
 func (c *Consumer) consumeOnce(ctx context.Context, handler func(context.Context, []byte) error) error {
+	c.ready.Store(false)
+	defer c.ready.Store(false)
 	conn, ch, err := dial(ctx, c.url)
 	if err != nil {
 		return err
@@ -339,6 +381,7 @@ func (c *Consumer) consumeOnce(ctx context.Context, handler func(context.Context
 	if err != nil {
 		return fmt.Errorf("consume: %w", err)
 	}
+	c.ready.Store(true)
 	connClosed := conn.NotifyClose(make(chan *amqp.Error, 1))
 	chClosed := ch.NotifyClose(make(chan *amqp.Error, 1))
 	for {

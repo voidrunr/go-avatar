@@ -1,0 +1,31 @@
+go-avatar has been deployed to namespace {{ .Release.Namespace }}.
+
+Application:
+{{- if .Values.ingress.enabled }}
+{{- if .Values.ingress.hosts }}
+  Ingress host: {{ (index .Values.ingress.hosts 0).host }}
+{{- else }}
+  Ingress:      enabled (no hosts configured)
+{{- end }}
+{{- else }}
+  Ingress:      disabled
+{{- end }}
+  API service:  http://{{ include "go-avatar.fullname" . }}-api:{{ .Values.api.port }}
+  Worker metrics: http://{{ include "go-avatar.fullname" . }}-worker:{{ .Values.worker.metricsPort }}/metrics
+
+{{- if .Values.observability.enabled }}
+
+Observability:
+  Prometheus:   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "go-avatar.fullname" . }}-prometheus {{ .Values.observability.prometheus.port }}:{{ .Values.observability.prometheus.port }}
+  Grafana:      kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "go-avatar.fullname" . }}-grafana {{ .Values.observability.grafana.port }}:{{ .Values.observability.grafana.port }}
+  Jaeger:       kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "go-avatar.fullname" . }}-jaeger 16686:16686
+{{- end }}
+{{- if .Values.serviceMonitor.enabled }}
+
+ServiceMonitor resources were created. Ensure your Prometheus Operator selects
+them via serviceMonitor.labels and that networkPolicy.allowExternalMetricsScrape
+(or networkPolicy.extraIngress) permits scraping when using an external Prometheus.
+{{- end }}
+
+Check pods:
+  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}

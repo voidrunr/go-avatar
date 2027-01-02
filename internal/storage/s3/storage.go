@@ -12,6 +12,7 @@ import (
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/voidrunr/go-avatar/internal/domain"
+	"github.com/voidrunr/go-avatar/internal/resilience"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -22,6 +23,7 @@ type Storage struct {
 	listObjects    func(context.Context, string, minio.ListObjectsOptions) <-chan minio.ObjectInfo
 	bucket         string
 	publicEndpoint string
+	breaker        *resilience.Breaker
 }
 
 func New(endpoint, accessKey, secretKey, bucket, region string, useSSL bool, publicEndpoint string) (*Storage, error) {
@@ -47,10 +49,30 @@ func New(endpoint, accessKey, secretKey, bucket, region string, useSSL bool, pub
 		listObjects:    cl.ListObjects,
 		bucket:         bucket,
 		publicEndpoint: publicEndpoint,
+		breaker:        resilience.New(resilience.Config{Name: "s3"}),
 	}, nil
 }
 
-func (s *Storage) EnsureBucket(ctx context.Context) error {
+func (s *Storage) record(ctx context.Context, permit *resilience.Permit, err error) {
+	if permit == nil {
+		return
+	}
+	switch {
+	case resilience.IsCanceled(ctx, err):
+		permit.Cancel()
+	case err == nil || errors.Is(err, domain.ErrNotFound):
+		permit.Success()
+	default:
+		permit.Failure()
+	}
+}
+
+func (s *Storage) EnsureBucket(ctx context.Context) (retErr error) {
+	permit, err := s.breaker.Allow()
+	if err != nil {
+		return err
+	}
+	defer func() { s.record(ctx, permit, retErr) }()
 	exists, err := s.client.BucketExists(ctx, s.bucket)
 	if err != nil {
 		return fmt.Errorf("bucket exists: %w", err)
@@ -64,11 +86,16 @@ func (s *Storage) EnsureBucket(ctx context.Context) error {
 	return nil
 }
 
-func (s *Storage) Put(ctx context.Context, key string, contentType string, data []byte) error {
+func (s *Storage) Put(ctx context.Context, key string, contentType string, data []byte) (retErr error) {
+	permit, err := s.breaker.Allow()
+	if err != nil {
+		return err
+	}
+	defer func() { s.record(ctx, permit, retErr) }()
 	ctx, span := otel.Tracer("go-avatar/storage/s3").Start(ctx, "s3.put_object")
 	defer span.End()
 	span.SetAttributes(attribute.String("s3.bucket", s.bucket), attribute.String("s3.key", key), attribute.Int("s3.bytes", len(data)))
-	_, err := s.client.PutObject(ctx, s.bucket, key, bytes.NewReader(data), int64(len(data)), minio.PutObjectOptions{ContentType: contentType})
+	_, err = s.client.PutObject(ctx, s.bucket, key, bytes.NewReader(data), int64(len(data)), minio.PutObjectOptions{ContentType: contentType})
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
@@ -77,7 +104,12 @@ func (s *Storage) Put(ctx context.Context, key string, contentType string, data 
 	return nil
 }
 
-func (s *Storage) Get(ctx context.Context, key string) ([]byte, string, error) {
+func (s *Storage) Get(ctx context.Context, key string) (_ []byte, _ string, retErr error) {
+	permit, err := s.breaker.Allow()
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { s.record(ctx, permit, retErr) }()
 	ctx, span := otel.Tracer("go-avatar/storage/s3").Start(ctx, "s3.get_object")
 	defer span.End()
 	span.SetAttributes(attribute.String("s3.bucket", s.bucket), attribute.String("s3.key", key))
@@ -108,11 +140,16 @@ func (s *Storage) Get(ctx context.Context, key string) ([]byte, string, error) {
 	return b, ct, nil
 }
 
-func (s *Storage) Delete(ctx context.Context, key string) error {
+func (s *Storage) Delete(ctx context.Context, key string) (retErr error) {
+	permit, err := s.breaker.Allow()
+	if err != nil {
+		return err
+	}
+	defer func() { s.record(ctx, permit, retErr) }()
 	ctx, span := otel.Tracer("go-avatar/storage/s3").Start(ctx, "s3.remove_object")
 	defer span.End()
 	span.SetAttributes(attribute.String("s3.bucket", s.bucket), attribute.String("s3.key", key))
-	err := s.client.RemoveObject(ctx, s.bucket, key, minio.RemoveObjectOptions{})
+	err = s.client.RemoveObject(ctx, s.bucket, key, minio.RemoveObjectOptions{})
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
@@ -129,7 +166,12 @@ func (s *Storage) PresignGet(ctx context.Context, key string, ttl time.Duration)
 	return u.String(), nil
 }
 
-func (s *Storage) Usage(ctx context.Context) (int64, error) {
+func (s *Storage) Usage(ctx context.Context) (_ int64, retErr error) {
+	permit, err := s.breaker.Allow()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { s.record(ctx, permit, retErr) }()
 	ctx, span := otel.Tracer("go-avatar/storage/s3").Start(ctx, "s3.bucket_usage")
 	defer span.End()
 	if s.listObjects == nil {
@@ -158,7 +200,12 @@ func sumObjectSizes(objects <-chan minio.ObjectInfo) (int64, error) {
 	return total, nil
 }
 
-func (s *Storage) Health(ctx context.Context) error {
+func (s *Storage) Health(ctx context.Context) (retErr error) {
+	permit, err := s.breaker.Allow()
+	if err != nil {
+		return err
+	}
+	defer func() { s.record(ctx, permit, retErr) }()
 	ctx, span := otel.Tracer("go-avatar/storage/s3").Start(ctx, "s3.health")
 	defer span.End()
 	exists, err := s.client.BucketExists(ctx, s.bucket)

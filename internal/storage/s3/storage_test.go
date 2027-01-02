@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/minio/minio-go/v7"
+	"github.com/voidrunr/go-avatar/internal/domain"
+	"github.com/voidrunr/go-avatar/internal/resilience"
 )
 
 func TestNew(t *testing.T) {
@@ -96,5 +98,42 @@ func TestUsageRequiresLister(t *testing.T) {
 	t.Parallel()
 	if _, err := (&Storage{}).Usage(context.Background()); err == nil {
 		t.Fatal("expected error")
+	}
+}
+
+func TestRecordCancellationReleasesHalfOpenSlot(t *testing.T) {
+	now := time.Unix(1000, 0)
+	breaker := resilience.New(resilience.Config{
+		MaxFailures: 1,
+		OpenTimeout: time.Second,
+		Now:         func() time.Time { return now },
+	})
+	store := &Storage{breaker: breaker}
+	permit, err := breaker.Allow()
+	if err != nil {
+		t.Fatalf("allow: %v", err)
+	}
+	store.record(context.Background(), permit, errors.New("s3 down"))
+	if breaker.State() != resilience.StateOpen {
+		t.Fatalf("state=%v", breaker.State())
+	}
+	now = now.Add(2 * time.Second)
+	permit, err = breaker.Allow()
+	if err != nil {
+		t.Fatalf("probe allow: %v", err)
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	store.record(canceled, permit, context.Canceled)
+	if breaker.State() != resilience.StateHalfOpen {
+		t.Fatalf("state=%v", breaker.State())
+	}
+	permit, err = breaker.Allow()
+	if err != nil {
+		t.Fatalf("allow after cancel: %v", err)
+	}
+	store.record(context.Background(), permit, domain.ErrNotFound)
+	if breaker.State() != resilience.StateClosed {
+		t.Fatalf("state=%v", breaker.State())
 	}
 }
